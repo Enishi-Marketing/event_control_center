@@ -10,6 +10,8 @@ from pathlib import Path
 from threading import Event
 
 from imageio_ffmpeg import get_ffmpeg_exe
+
+from services.file_publication import publish_new_file
 from services.media_identity import media_identity, same_content
 from services.video_proxy_validation import record_proxy
 
@@ -139,10 +141,7 @@ class SocialVideoService:
             proxy_identity = media_identity(staged)
             if replace_existing:
                 os.replace(staged, destination)
-            else:
-                try:
-                    os.link(staged, destination)
-                except FileExistsError:
-                    return False
+            elif not publish_new_file(staged, destination):
+                return False
             record_proxy(event_folder, source, destination, original_identity, proxy_identity)
         return True

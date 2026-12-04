@@ -9,6 +9,7 @@ from threading import Event
 
 from PIL import Image
 
+from services.file_publication import publish_new_file
 from services.importer import PHOTO_EXTENSIONS, is_system_file
 from services.metadata_service import MetadataService
 from services.photo_brightness import brighten, extra_brightness_amount
@@ -170,10 +171,7 @@ class UneditedJpgService:
             if replace_existing:
                 os.replace(staged, destination)
             else:
-                try:
-                    os.link(staged, destination)
-                except FileExistsError:
-                    return False
+                return publish_new_file(staged, destination)
         return True
 
     def _image_dimensions(self, source: Path) -> tuple[int, int] | None:

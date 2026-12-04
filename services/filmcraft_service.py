@@ -20,6 +20,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from config.config import AppConfig
+from services.file_publication import publish_new_file
 from services.filmcraft_client import FilmcraftClient
 from services.filmcraft_media import capture_time
 from services.importer import VIDEO_EXTENSIONS, is_system_file
@@ -416,8 +417,8 @@ class FilmcraftService:
                     backup.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(canonical, backup)
                     os.replace(draft, target)
-                else:
-                    os.link(draft, target)
+                elif not publish_new_file(draft, target):
+                    raise FileExistsError(f"FilmCraft project already exists: {target}")
                 summary.project_path = str(target)
                 summary.videos = len(active)
                 if any("assumed" in a["capture_method"] for a in active):
