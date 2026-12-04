@@ -214,16 +214,40 @@ struct MediaScan: Codable {
     let otherFiles: [String]?
 }
 
+enum ImportDrivePriority: String, Codable, CaseIterable {
+    case normal, last, ignore
+
+    var title: String {
+        switch self {
+        case .normal: "Normal"
+        case .last: "Use last"
+        case .ignore: "Ignore"
+        }
+    }
+}
+
 struct ImportSourceInfo: Codable, Identifiable, Hashable {
     let name: String
     let path: String
     let isRemovable: Bool
+    let priority: ImportDrivePriority
 
     var id: String { path }
 }
 
 struct ImportSourcesResponse: Codable {
     let sources: [ImportSourceInfo]
+}
+
+struct ImportDriveSetting: Codable, Identifiable {
+    let id: String
+    let name: String
+    let path: String?
+    let priority: ImportDrivePriority
+}
+
+struct ImportDriveSettingsResponse: Codable {
+    let drives: [ImportDriveSetting]
 }
 
 struct ImportMediaPayload: Codable {

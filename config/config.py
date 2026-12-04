@@ -1,9 +1,16 @@
 from pathlib import Path
 from datetime import date
+from tempfile import NamedTemporaryFile
+from typing import TypedDict
 import os
 import re
 import sys
 import json
+
+
+class ImportDrivePreference(TypedDict):
+    name: str
+    priority: str
 
 
 def _unquote_path(value: str) -> str:
@@ -52,6 +59,7 @@ def _school_year_to_event_year(school_year: str) -> str:
 
 
 def _write_local_settings(settings_path: Path, updates: dict[str, str]) -> None:
+    settings_path = settings_path.resolve()
     lines = settings_path.read_text(encoding="utf-8").splitlines() if settings_path.exists() else []
     seen: set[str] = set()
     updated_lines: list[str] = []
@@ -74,7 +82,14 @@ def _write_local_settings(settings_path: Path, updates: dict[str, str]) -> None:
             updated_lines.append(f"{key}={value}")
 
     settings_path.parent.mkdir(parents=True, exist_ok=True)
-    settings_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+    temporary = NamedTemporaryFile(mode="w", encoding="utf-8", dir=settings_path.parent, delete=False)
+    temporary_path = Path(temporary.name)
+    try:
+        with temporary:
+            temporary.write("\n".join(updated_lines) + "\n")
+        temporary_path.replace(settings_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def _local_settings_path(app_name: str) -> Path:
@@ -140,6 +155,9 @@ class AppConfig:
         os.environ.get("ARCHIVE_DRIVE_ROOT", str(MULTIMEDIA_EVENTS_ROOT))
     )
     DEFAULT_SESSION_GAP_MINUTES = 20
+    IMPORT_DRIVE_PREFERENCES: dict[str, ImportDrivePreference] = json.loads(
+        os.environ.get("IMPORT_DRIVE_PREFERENCES", "{}")
+    )
     LIGHTROOM_TEMPLATE_OVERRIDE = _template_override(
         "LIGHTROOM_TEMPLATE_DIR", Path.home() / "Documents" / "Blank_Lightroom"
     )
@@ -178,6 +196,19 @@ class AppConfig:
         "HERO_CATALOG_PATH",
         str(Path.home() / "Library" / "Application Support" / APP_NAME / "hero_library.sqlite3"),
     )).expanduser()
+
+    @classmethod
+    def set_import_drive_priority(cls, drive_id: str, name: str, priority: str) -> None:
+        if not drive_id.strip() or not name.strip() or priority not in {"normal", "last", "ignore"}:
+            raise ValueError("Choose an import drive and a valid priority.")
+
+        preferences = cls.IMPORT_DRIVE_PREFERENCES.copy()
+        if priority == "normal":
+            preferences.pop(drive_id, None)
+        else:
+            preferences[drive_id] = {"name": name, "priority": priority}
+        _write_local_settings(cls.LOCAL_SETTINGS_PATH, {"IMPORT_DRIVE_PREFERENCES": json.dumps(preferences)})
+        cls.IMPORT_DRIVE_PREFERENCES = preferences
 
     @classmethod
     def set_hero_settings(cls, source_roots: list[str], workspace_root: str, publish_root: str) -> None:

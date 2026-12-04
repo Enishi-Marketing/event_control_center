@@ -134,8 +134,8 @@ final class AppState: ObservableObject {
         return result
     }
 
-    func availableSources() async -> [ImportSourceInfo] {
-        guard let client else { return [] }
+    func availableSources() async -> [ImportSourceInfo]? {
+        guard let client else { return nil }
         do {
             let result: ImportSourcesResponse = try await client.request(
                 "available_sources",
@@ -143,8 +143,26 @@ final class AppState: ObservableObject {
             )
             return result.sources
         } catch {
-            return []
+            return nil
         }
+    }
+
+    func importDriveSettings() async -> [ImportDriveSetting]? {
+        var result: ImportDriveSettingsResponse?
+        await perform(showSuccess: false) {
+            result = try await self.request("import_drive_settings", payload: EmptyPayload())
+        }
+        return result?.drives
+    }
+
+    func saveImportDrivePriority(_ priority: ImportDrivePriority, for drive: ImportDriveSetting) async -> [ImportDriveSetting]? {
+        struct Payload: Encodable { let id: String; let name: String; let priority: ImportDrivePriority }
+        var result: ImportDriveSettingsResponse?
+        await perform(showSuccess: false) {
+            result = try await self.request("save_import_drive_priority", payload: Payload(id: drive.id, name: drive.name, priority: priority))
+            self.notice = "Import drive priority saved."
+        }
+        return result?.drives
     }
 
     func importMedia(

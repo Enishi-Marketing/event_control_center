@@ -114,6 +114,7 @@ struct ImportView: View {
     @State private var sourceIsRemovable = false
     @State private var detectedSources: [ImportSourceInfo] = []
     @State private var selectedDetectedSourcePath = ""
+    @State private var automaticallySelectedFallback = false
     @State private var sessionGap = 20
     @State private var scan: MediaScan?
     @State private var isScanning = false
@@ -194,6 +195,7 @@ struct ImportView: View {
                 case .source:
                     sourcePath = url.path
                     selectedDetectedSourcePath = ""
+                    automaticallySelectedFallback = false
                     sourceIsRemovable = false
                     scan = nil
                     clearCardSafetyStatus()
@@ -351,18 +353,14 @@ struct ImportView: View {
                     Text("Watching for an SD card or other removable media…")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Picker("Detected media", selection: $selectedDetectedSourcePath) {
-                        Text("Select detected media").tag("")
+                    Picker("Detected media", selection: Binding(
+                        get: { selectedDetectedSourcePath },
+                        set: { path in selectDetectedSource(detectedSources.first { $0.path == path }) }
+                    )) {
+                        Text("Select detected media").tag("").disabled(true)
                         ForEach(detectedSources) { source in
-                            Text(source.name).tag(source.path)
+                            Text(source.priority == .last ? "\(source.name) (Use last)" : source.name).tag(source.path)
                         }
-                    }
-                    .onChange(of: selectedDetectedSourcePath) { _, path in
-                        guard !path.isEmpty else { return }
-                        sourcePath = path
-                        sourceIsRemovable = detectedSources.first { $0.path == path }?.isRemovable ?? false
-                        scan = nil
-                        clearCardSafetyStatus()
                     }
                 }
                 HStack {
@@ -483,9 +481,11 @@ struct ImportView: View {
 
     private func scanMedia() async {
         guard !isScanning, !sourcePath.isEmpty else { return }
+        let path = sourcePath
+        automaticallySelectedFallback = false
         isScanning = true
         defer { isScanning = false }
-        if let value = await app.scan(source: sourcePath, gap: sessionGap) {
+        if let value = await app.scan(source: path, gap: sessionGap), sourcePath == path, !Task.isCancelled {
             scan = value; selectedSessions = Set(value.sessions.map(\.index))
         }
     }
@@ -501,30 +501,40 @@ struct ImportView: View {
 
     private func monitorRemovableMedia() async {
         while !Task.isCancelled {
-            let sources = await app.availableSources()
-            let previousPaths = Set(detectedSources.map(\.path))
-            detectedSources = sources
-
-            let selectedSourceStillAvailable = sources.contains {
-                $0.path == selectedDetectedSourcePath
-            }
-            if let firstSource = sources.first,
-               sourcePath.isEmpty || (!selectedDetectedSourcePath.isEmpty && !selectedSourceStillAvailable) {
-                sourcePath = firstSource.path
-                sourceIsRemovable = firstSource.isRemovable
-                selectedDetectedSourcePath = firstSource.path
-                scan = nil
-                clearCardSafetyStatus()
-                if !previousPaths.contains(firstSource.path) {
-                    app.notice = "Detected \(firstSource.name). Ready to scan media."
-                    if !isImporting && !isScanning {
-                        Task { await scanMedia() }
-                    }
-                }
-            }
-
+            await refreshDetectedSources()
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
+    }
+
+    private func refreshDetectedSources() async {
+        guard let sources = await app.availableSources(), !Task.isCancelled,
+              !app.isWorking, !isImporting, !isScanning, !isCleaningUpSource, pendingSourceCleanup == nil else { return }
+
+        let previousSources = detectedSources
+        detectedSources = sources
+        let selectedDriveDisappeared = !selectedDetectedSourcePath.isEmpty
+            && !sources.contains { $0.path == selectedDetectedSourcePath }
+        let normalDriveAvailable = sources.first?.priority == .normal
+        guard sourcePath.isEmpty || selectedDriveDisappeared || (automaticallySelectedFallback && normalDriveAvailable) else { return }
+
+        guard let firstSource = sources.first, normalDriveAvailable || cardSafetyMessage == nil else {
+            if selectedDriveDisappeared { selectDetectedSource(nil) }
+            return
+        }
+        selectDetectedSource(firstSource, automatically: true)
+        if normalDriveAvailable, !previousSources.contains(where: { $0.path == firstSource.path && $0.priority == .normal }) {
+            app.notice = "Detected \(firstSource.name). Ready to scan media."
+            await scanMedia()
+        }
+    }
+
+    private func selectDetectedSource(_ source: ImportSourceInfo?, automatically: Bool = false) {
+        selectedDetectedSourcePath = source?.path ?? ""
+        sourcePath = selectedDetectedSourcePath
+        sourceIsRemovable = source?.isRemovable ?? false
+        automaticallySelectedFallback = automatically && source?.priority == .last
+        scan = nil
+        if source != nil { clearCardSafetyStatus() }
     }
 
     private func importSelected() async {
@@ -1361,6 +1371,7 @@ struct SettingsView: View {
     @State private var choosingPremiereTemplate = false
     @State private var lightroomTemplateDir = ""
     @State private var premiereTemplate = ""
+    @State private var importDrives: [ImportDriveSetting]?
 
     var body: some View {
         ScrollView {
@@ -1378,6 +1389,7 @@ struct SettingsView: View {
                         HStack { Spacer(); Button("Save settings") { Task { await save() } }.buttonStyle(.borderedProminent).disabled(eventYear.isEmpty || sharedRoot.isEmpty || localRoot.isEmpty || app.isWorking) }
                     }
                 }
+                importDrivesCard
                 Card {
                     VStack(alignment: .leading, spacing: 16) {
                         Label("Editing project templates", systemImage: "square.on.square").font(.headline)
@@ -1412,6 +1424,7 @@ struct SettingsView: View {
         }
         .onChange(of: app.configuration?.defaultEventYear) { _, _ in fillFromConfig() }
         .onAppear { fillFromConfig() }
+        .task { await refreshImportDrives() }
         .fileImporter(isPresented: $choosingSheetsCredentials, allowedContentTypes: [.json]) { result in
             if case .success(let url) = result { sheetsCredentialsFile = url.path }
         }
@@ -1427,6 +1440,59 @@ struct SettingsView: View {
         .fileImporter(isPresented: $choosingPremiereTemplate, allowedContentTypes: [.data]) { result in
             if case .success(let url) = result { premiereTemplate = url.path }
         }
+    }
+
+    private var importDrivesCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Label("Import drives", systemImage: "externaldrive").font(.headline)
+                    Spacer()
+                    Button("Refresh drives") { Task { await refreshImportDrives() } }
+                        .disabled(app.isWorking)
+                }
+                Text("Use last keeps a drive below normal sources and waits for you to scan it. Ignore hides it from detected media. You can still use Choose media folder.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let importDrives {
+                    if importDrives.isEmpty {
+                        Text("No import drives detected. Connect a drive and refresh.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(importDrives) { drive in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(drive.name)
+                                Text(drive.path ?? "Disconnected")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Picker("Priority for \(drive.name)", selection: Binding(
+                                get: { drive.priority },
+                                set: { priority in
+                                    Task {
+                                        if let drives = await app.saveImportDrivePriority(priority, for: drive) {
+                                            self.importDrives = drives
+                                        }
+                                    }
+                                }
+                            )) {
+                                ForEach(ImportDrivePriority.allCases, id: \.self) { priority in
+                                    Text(priority.title).tag(priority)
+                                }
+                            }
+                            .labelsHidden()
+                            .disabled(app.isWorking)
+                        }
+                    }
+                } else if app.isWorking {
+                    ProgressView().controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private func refreshImportDrives() async {
+        if let drives = await app.importDriveSettings() { importDrives = drives }
     }
 
     private func fillFromConfig() {

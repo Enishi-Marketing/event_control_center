@@ -4,6 +4,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from config.config import AppConfig
+
 
 @dataclass(frozen=True)
 class ImportSource:
@@ -12,12 +14,21 @@ class ImportSource:
     name: str
     path: Path
     is_removable: bool = False
+    drive_id: str = ""
+    priority: str = "normal"
 
 
 class DriveDetector:
     """Detects removable media and user-selectable import sources."""
 
     def available_sources(self) -> list[ImportSource]:
+        return sorted(
+            (source for source in self.detected_drives() if source.priority != "ignore"),
+            key=lambda source: source.priority == "last",
+        )
+
+    def detected_drives(self) -> list[ImportSource]:
+        """List eligible volumes even when hidden from automatic source detection."""
         sources: list[ImportSource] = []
 
         for root in self._candidate_roots():
@@ -35,7 +46,7 @@ class DriveDetector:
                 continue
             if relative.parts:
                 mount = root / relative.parts[0]
-                if self._is_importable_mount(root, mount):
+                if self._importable_source(root, mount) is not None:
                     return mount
         return None
 
@@ -53,37 +64,39 @@ class DriveDetector:
             return []
 
         for child in children:
-            if child.is_dir() and self._is_importable_mount(root, child):
-                sources.append(
-                    ImportSource(
-                        name=child.name,
-                        path=child,
-                        is_removable=True,
-                    )
-                )
+            if child.is_dir() and (source := self._importable_source(root, child)) is not None:
+                sources.append(source)
 
         return sources
 
-    def _is_importable_mount(self, root: Path, child: Path) -> bool:
+    def _importable_source(self, root: Path, child: Path) -> ImportSource | None:
         if root == Path("/Volumes") and child.name == "Macintosh HD":
-            return False
+            return None
         if child.name.startswith("."):
-            return False
-        if root != Path("/Volumes") or platform.system() != "Darwin":
-            return True
-        try:
-            result = subprocess.run(
-                ["diskutil", "info", "-plist", str(child)],
-                check=True,
-                capture_output=True,
-                timeout=5,
-            )
-            info = plistlib.loads(result.stdout)
-        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
-            return False
-        return (
-            bool(info.get("Ejectable"))
-            and bool(info.get("WritableVolume"))
-            and not bool(info.get("Internal"))
-            and str(info.get("BusProtocol", "")).casefold() != "disk image"
-        )
+            return None
+
+        drive_id = str(child)
+        if root == Path("/Volumes") and platform.system() == "Darwin":
+            try:
+                result = subprocess.run(
+                    ["diskutil", "info", "-plist", str(child)],
+                    check=True,
+                    capture_output=True,
+                    timeout=5,
+                )
+                info = plistlib.loads(result.stdout)
+            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
+                return None
+            if not (
+                info.get("Ejectable")
+                and info.get("WritableVolume")
+                and not info.get("Internal")
+                and str(info.get("BusProtocol", "")).casefold() != "disk image"
+            ):
+                return None
+            if volume_uuid := info.get("VolumeUUID"):
+                drive_id = str(volume_uuid).lower()
+
+        preference = AppConfig.IMPORT_DRIVE_PREFERENCES.get(drive_id)
+        priority = preference["priority"] if preference else "normal"
+        return ImportSource(child.name, child, is_removable=True, drive_id=drive_id, priority=priority)

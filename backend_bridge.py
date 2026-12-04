@@ -128,10 +128,33 @@ def _available_sources(_payload: dict[str, Any]) -> dict[str, Any]:
                 "name": source.name,
                 "path": str(source.path),
                 "is_removable": source.is_removable,
+                "priority": source.priority,
             }
             for source in DriveDetector().available_sources()
         ]
     }
+
+
+def _import_drive_settings(_payload: dict[str, Any]) -> dict[str, Any]:
+    drives = {
+        source.drive_id: {
+            "id": source.drive_id,
+            "name": source.name,
+            "path": str(source.path),
+            "priority": source.priority,
+        }
+        for source in DriveDetector().detected_drives()
+    }
+    for drive_id, preference in AppConfig.IMPORT_DRIVE_PREFERENCES.items():
+        drives.setdefault(drive_id, {"id": drive_id, "path": None, **preference})
+    return {"drives": sorted(drives.values(), key=lambda drive: drive["name"].casefold())}
+
+
+def _save_import_drive_priority(payload: dict[str, Any]) -> dict[str, Any]:
+    AppConfig.set_import_drive_priority(
+        str(payload.get("id", "")), str(payload.get("name", "")), str(payload.get("priority", ""))
+    )
+    return _import_drive_settings({})
 
 
 def _create_event(payload: dict[str, Any]) -> dict[str, Any]:
@@ -614,6 +637,8 @@ def _dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
     commands: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         "config": lambda _payload: _config(),
         "available_sources": _available_sources,
+        "import_drive_settings": _import_drive_settings,
+        "save_import_drive_priority": _save_import_drive_priority,
         "create_event": _create_event,
         "inspect_existing_event": _inspect_existing_event,
         "scan_media": lambda values: _scan_result(
