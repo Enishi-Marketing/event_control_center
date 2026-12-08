@@ -201,14 +201,13 @@ class ArchiveService:
         event_folders: list[tuple[Path, str]] = []
 
         for child in source_root.iterdir():
-            if child.is_dir() and EVENT_FOLDER_PATTERN.match(child.name):
-                event_folders.append((child, source_root.name))
-
-        for year_folder in source_root.iterdir():
-            if not year_folder.is_dir() or year_folder.is_symlink():
+            if child.name.startswith(".") or not child.is_dir():
                 continue
-            for event_folder in year_folder.iterdir():
-                if event_folder.is_dir() and EVENT_FOLDER_PATTERN.match(event_folder.name):
-                    event_folders.append((event_folder, year_folder.name))
+            if EVENT_FOLDER_PATTERN.match(child.name):
+                event_folders.append((child, source_root.name))
+            elif not child.is_symlink():
+                for event_folder in child.iterdir():
+                    if EVENT_FOLDER_PATTERN.match(event_folder.name) and event_folder.is_dir():
+                        event_folders.append((event_folder, child.name))
 
         return event_folders

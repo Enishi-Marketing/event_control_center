@@ -1,3 +1,4 @@
+import errno
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +20,27 @@ class ArchiveServiceTests(unittest.TestCase):
         self.destination = self.local / '2026-27' / self.event.name
         self.destination.parent.mkdir(parents=True)
         self.service = ArchiveService()
+
+    def test_discovery_skips_protected_volume_metadata(self):
+        spotlight = self.local / '.Spotlight-V100'
+        spotlight.mkdir()
+        self.destination.symlink_to(self.event, target_is_directory=True)
+        flat_event = self.local / '2026.11.03 - Open House'
+        flat_event.mkdir()
+        iterdir = Path.iterdir
+
+        def guarded_iterdir(path):
+            if path == spotlight:
+                raise PermissionError(errno.EPERM, 'Operation not permitted', str(path))
+            return iterdir(path)
+
+        with patch.object(Path, 'iterdir', guarded_iterdir):
+            candidates = self.service.discover_candidates(self.local, self.drive)
+
+        self.assertEqual(
+            [(candidate.source, candidate.year, candidate.already_archived) for candidate in candidates],
+            [(self.destination, '2026-27', True), (flat_event, self.local.name, False)],
+        )
 
     def test_download_and_rearchive(self):
         self.destination.symlink_to(self.event, target_is_directory=True)
