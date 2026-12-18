@@ -127,11 +127,17 @@ struct ImportView: View {
     @State private var lastFilmcraftResult: FilmcraftResult?
     @State private var lastLightcraftPath: String?
     @State private var isCleaningUpSource = false
+    @State private var cleanupProgress: SourceCleanupProgress?
+    @State private var cleanupStartedAt = Date()
+    @State private var cleanupLastUpdate = Date()
+    @State private var retryEjectSource: String?
+    @State private var cardCleanupDeleted = 0
     @State private var cardSafetyMessage: String?
     @State private var cardIsSafeToRemove = false
     @State private var choosingFolder = false
     @State private var folderPurpose: FolderPurpose = .source
     @State private var replaceExisting = false
+    @State private var confirmReprocess = false
     @AppStorage("uneditedJPGBrightness") private var jpgBrightness = 50.0
 
     private let gradeGroups = [
@@ -141,18 +147,25 @@ struct ImportView: View {
         ("Year Levels", (1...12).map { "Grade \($0)" }),
     ]
 
+    private var isReprocessingEvent: Bool { destination == .reprocessEvent }
+
+    private var reprocessedFolderName: String {
+        "\(DateFormatter.eventDate.string(from: eventDate)) - \(eventName.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 PageHeader(title: "Import media", subtitle: "Prepare an event, review camera sessions, and bring in verified files.")
                 eventCard
-                sourceCard
+                if isReprocessingEvent { reprocessSourceCard } else { sourceCard }
                 if isScanning { MediaScanProgressPanel() }
                 if let scan { scanCard(scan) }
                 if let check = lastImportCheck {
                     Card {
                         VStack(alignment: .leading, spacing: 8) {
-                            Label(check.warnings.isEmpty ? "Import count check passed" : "Import needs attention — keep the source",
+                            Label(check.warnings.isEmpty ? "Import count check passed" :
+                                    (isReprocessingEvent ? "Reprocessing needs attention" : "Import needs attention — keep the source"),
                                   systemImage: check.warnings.isEmpty ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
                                 .foregroundStyle(check.warnings.isEmpty ? Color.green : Color.orange)
                             Text("Verified originals: \(check.verifiedOriginalCount) of \(check.selectedCount) selected")
@@ -200,7 +213,11 @@ struct ImportView: View {
                     scan = nil
                     clearCardSafetyStatus()
                 case .existingEvent:
-                    Task { await useExistingEvent(url.path) }
+                    if isReprocessingEvent {
+                        Task { await useReprocessEvent(url.path) }
+                    } else {
+                        Task { await useExistingEvent(url.path) }
+                    }
                 }
             case .failure(let error):
                 if (error as NSError).code != NSUserCancelledError {
@@ -220,6 +237,7 @@ struct ImportView: View {
             Task { await refreshKeywordVocabulary() }
         }
         .onChange(of: sourcePath) { _, path in
+            guard !isReprocessingEvent else { return }
             if !path.isEmpty && !isCleaningUpSource {
                 clearCardSafetyStatus()
                 if !isImporting { lastImportCheck = nil; lastFilmcraftResult = nil; lastLightcraftPath = nil }
@@ -233,8 +251,27 @@ struct ImportView: View {
         }
         .onChange(of: destination) { old, new in
             currentFolder = nil
-            if old == .existingEvent { eventName = "" }
-            if new == .existingEvent { openFolderPicker(.existingEvent) }
+            if old == .existingEvent || old == .reprocessEvent { eventName = "" }
+            if old == .reprocessEvent || new == .reprocessEvent {
+                sourcePath = ""
+                selectedDetectedSourcePath = ""
+                sourceIsRemovable = false
+                automaticallySelectedFallback = false
+                scan = nil
+                selectedSessions = []
+                lastImportCheck = nil
+                lastFilmcraftResult = nil
+                lastLightcraftPath = nil
+                pendingSourceCleanup = nil
+                clearCardSafetyStatus()
+            }
+            if new == .existingEvent || new == .reprocessEvent { openFolderPicker(.existingEvent) }
+        }
+        .alert("Reprocess this event folder?", isPresented: $confirmReprocess) {
+            Button("Cancel", role: .cancel) {}
+            Button("Reprocess event") { Task { await importSelected() } }
+        } message: {
+            Text("ECC will rename the selected folder to \(reprocessedFolderName), move all discovered photos and videos into Raw, and run the usual import steps. Existing editing projects stay in place. JPG and smaller-video copies will be refreshed. Media paths may change.")
         }
         .alert(
             "Delete verified imported media and eject the card?",
@@ -332,17 +369,47 @@ struct ImportView: View {
                             .menuStyle(.borderedButton)
                         }
                     }
-                    HStack {
-                        Toggle("Replace metadata if this event already exists", isOn: $replaceExisting).font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Button {
-                            Task { await createEvent() }
-                        } label: { Label("Create event", systemImage: "folder.badge.plus") }
-                        .buttonStyle(.borderedProminent).disabled(eventName.trimmingCharacters(in: .whitespaces).isEmpty || app.isWorking)
+                    if !isReprocessingEvent {
+                        HStack {
+                            Toggle("Replace metadata if this event already exists", isOn: $replaceExisting).font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                Task { await createEvent() }
+                            } label: { Label("Create event", systemImage: "folder.badge.plus") }
+                            .buttonStyle(.borderedProminent).disabled(eventName.trimmingCharacters(in: .whitespaces).isEmpty || app.isWorking)
+                        }
                     }
                 }
             }
         }
+        .disabled(isImporting)
+    }
+
+    private var reprocessSourceCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                Label("Event folder to reprocess", systemImage: "folder.badge.gearshape").font(.headline)
+                HStack {
+                    Text(sourcePath.isEmpty ? "Choose a single existing event folder." : sourcePath)
+                        .lineLimit(2).textSelection(.enabled)
+                    Spacer()
+                    Button("Choose event folder") { openFolderPicker(.existingEvent) }
+                }
+                Text("ECC searches the folder and its subfolders, including Finals, for media. ECC-generated copies and editing-project folders are excluded from the scan.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !sourcePath.isEmpty {
+                    LabeledContent("New folder name", value: reprocessedFolderName)
+                    HStack {
+                        Spacer()
+                        Button { Task { await scanMedia() } } label: {
+                            Label("Scan event folder", systemImage: "viewfinder")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+        }
+        .disabled(app.isWorking || isScanning || isImporting)
     }
 
     private var sourceCard: some View {
@@ -362,11 +429,13 @@ struct ImportView: View {
                             Text(source.priority == .last ? "\(source.name) (Use last)" : source.name).tag(source.path)
                         }
                     }
+                    .disabled(isImporting || isCleaningUpSource)
                 }
                 HStack {
                     Text(sourcePath.isEmpty ? "Choose an SD card or media folder." : sourcePath).lineLimit(1).foregroundStyle(sourcePath.isEmpty ? .secondary : .primary)
                     Spacer()
                     Button("Choose media folder") { openFolderPicker(.source) }
+                        .disabled(isImporting || isCleaningUpSource)
                 }
                 if !sourcePath.isEmpty {
                     Text(sourceIsRemovable
@@ -381,11 +450,10 @@ struct ImportView: View {
                         .buttonStyle(.bordered).disabled(sourcePath.isEmpty || app.isWorking || isScanning || isCleaningUpSource)
                 }
                 if isCleaningUpSource {
-                    CardSafetyPanel(
-                        title: "Cleaning up card — do not pull it",
-                        message: "Deleting verified files and asking macOS to eject the card…",
-                        isSafe: false,
-                        isWorking: true
+                    CardCleanupProgressPanel(
+                        progress: cleanupProgress,
+                        startedAt: cleanupStartedAt,
+                        lastUpdate: cleanupLastUpdate
                     )
                 } else if let cardSafetyMessage {
                     CardSafetyPanel(
@@ -394,6 +462,12 @@ struct ImportView: View {
                         isSafe: cardIsSafeToRemove,
                         isWorking: false
                     )
+                    if retryEjectSource != nil {
+                        Button("Retry eject", systemImage: "eject") {
+                            Task { await retryCardEjection() }
+                        }
+                        .disabled(app.isWorking)
+                    }
                 }
             }
         }
@@ -403,26 +477,30 @@ struct ImportView: View {
         Card {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Label("Media sessions", systemImage: "rectangle.stack.badge.play").font(.headline)
+                    Label(isReprocessingEvent ? "Event media" : "Media sessions", systemImage: "rectangle.stack.badge.play").font(.headline)
                     Spacer()
                     Text("\(scan.photoCount) photos · \(scan.videoCount) videos").foregroundStyle(.secondary)
                 }
                 if scan.photoCount > 0 {
                     JpgBrightnessControl(level: $jpgBrightness)
                         .disabled(isImporting)
-                    Text("Previews show the selected lift. New unedited JPGs use it when imported.")
+                    Text(isReprocessingEvent ? "Unedited JPGs will be regenerated with this brightness." :
+                         "Previews show the selected lift. New unedited JPGs use it when imported.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if let otherFiles = scan.otherFiles, !otherFiles.isEmpty {
-                    Text("\(otherFiles.count) other files will stay on the source.")
+                    Text(isReprocessingEvent ? "\(otherFiles.count) other files will remain in the event." :
+                         "\(otherFiles.count) other files will stay on the source.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 if !scan.failures.isEmpty {
-                    Text("\(scan.failures.count) source read issue(s). Keep the source; the scan may be incomplete.")
+                    Text(isReprocessingEvent ? "\(scan.failures.count) source read issue(s). Resolve these before reprocessing." :
+                         "\(scan.failures.count) source read issue(s). Keep the source; the scan may be incomplete.")
                         .font(.callout).foregroundStyle(.orange)
                 }
                 ForEach(scan.sessions) { session in
                     SessionRow(session: session, selectedSessions: $selectedSessions, brightness: jpgBrightness)
+                        .disabled(isReprocessingEvent || isImporting)
                 }
                 if isImporting {
                     ImportProgressPanel(
@@ -431,13 +509,27 @@ struct ImportView: View {
                     )
                 }
                 HStack {
-                    Button("Select all") { selectedSessions = Set(scan.sessions.map(\.index)) }.buttonStyle(.link)
-                    Button("Select none") { selectedSessions = [] }.buttonStyle(.link)
+                    if !isReprocessingEvent {
+                        Button("Select all") { selectedSessions = Set(scan.sessions.map(\.index)) }.buttonStyle(.link)
+                        Button("Select none") { selectedSessions = [] }.buttonStyle(.link)
+                    } else {
+                        Text("All discovered media will be processed.").font(.caption).foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    Button { Task { await importSelected() } } label: { Label("Import selected media", systemImage: "square.and.arrow.down.fill") }
-                        .buttonStyle(.borderedProminent).disabled(currentFolder == nil || selectedSessions.isEmpty || app.isWorking || isImporting)
+                    if isReprocessingEvent {
+                        Button { confirmReprocess = true } label: {
+                            Label("Reprocess event", systemImage: "folder.badge.gearshape")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(sourcePath.isEmpty || scan.sessions.isEmpty || !scan.failures.isEmpty ||
+                                  eventName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                                  app.isWorking || isImporting)
+                    } else {
+                        Button { Task { await importSelected() } } label: { Label("Import selected media", systemImage: "square.and.arrow.down.fill") }
+                            .buttonStyle(.borderedProminent).disabled(currentFolder == nil || selectedSessions.isEmpty || app.isWorking || isImporting)
+                    }
                 }
-                if currentFolder == nil {
+                if currentFolder == nil && !isReprocessingEvent {
                     Text(destination == .existingEvent ? "Choose the existing event folder to enable importing." : "Create the event first to enable importing.")
                         .font(.caption).foregroundStyle(.orange)
                 }
@@ -446,7 +538,7 @@ struct ImportView: View {
     }
 
     private func createEvent() async {
-        guard destination != .existingEvent else { return }
+        guard destination != .existingEvent, !isReprocessingEvent else { return }
         let date = DateFormatter.eventDate.string(from: eventDate)
         let finalKeywords = KeywordTags.canonicalized(keywords + [keywordDraft], using: keywordSuggestions)
         let payload = CreateEventPayload(eventName: eventName, eventDate: date, destination: destination.rawValue, schoolYear: schoolYear, description: description, keywords: finalKeywords, grades: selectedGrades.sorted(), allowOverwrite: replaceExisting)
@@ -479,13 +571,34 @@ struct ImportView: View {
         app.notice = "Existing event selected. Its metadata will be kept."
     }
 
+    private func useReprocessEvent(_ folder: String) async {
+        guard let event = await app.inspectExistingEvent(folder: folder, reprocess: true),
+              isReprocessingEvent else { return }
+        sourcePath = event.eventFolder
+        eventName = event.eventName
+        eventDate = DateFormatter.eventDate.date(from: event.eventDate) ?? Date()
+        schoolYear = event.schoolYear ?? ""
+        applyDefaultSchoolYear()
+        description = event.description ?? ""
+        keywords = event.keywords ?? []
+        keywordDraft = ""
+        selectedGrades = Set(event.grades ?? [])
+        scan = nil
+        lastImportCheck = nil
+        lastFilmcraftResult = nil
+        lastLightcraftPath = nil
+        await scanMedia()
+    }
+
     private func scanMedia() async {
         guard !isScanning, !sourcePath.isEmpty else { return }
         let path = sourcePath
         automaticallySelectedFallback = false
         isScanning = true
         defer { isScanning = false }
-        if let value = await app.scan(source: path, gap: sessionGap), sourcePath == path, !Task.isCancelled {
+        let reprocess = isReprocessingEvent
+        if let value = await app.scan(source: path, gap: sessionGap, reprocess: reprocess),
+           sourcePath == path, isReprocessingEvent == reprocess, !Task.isCancelled {
             scan = value; selectedSessions = Set(value.sessions.map(\.index))
         }
     }
@@ -507,7 +620,10 @@ struct ImportView: View {
     }
 
     private func refreshDetectedSources() async {
+        guard !isReprocessingEvent, !app.isWorking, !isImporting, !isScanning,
+              !isCleaningUpSource, pendingSourceCleanup == nil else { return }
         guard let sources = await app.availableSources(), !Task.isCancelled,
+              !isReprocessingEvent,
               !app.isWorking, !isImporting, !isScanning, !isCleaningUpSource, pendingSourceCleanup == nil else { return }
 
         let previousSources = detectedSources
@@ -538,10 +654,20 @@ struct ImportView: View {
     }
 
     private func importSelected() async {
-        guard let currentFolder, let scan else { return }
-        let importedFromRemovableCard = sourceIsRemovable
-        let selectedFilePaths = scan.sessions.filter { selectedSessions.contains($0.index) }.flatMap(\.filePaths)
-        let payload = ImportMediaPayload(source: sourcePath, eventFolder: currentFolder, sessionGapMinutes: sessionGap, sessionIndexes: selectedSessions.sorted(), eventName: eventName, brightness: Int(jpgBrightness), selectedFilePaths: selectedFilePaths)
+        let reprocess = isReprocessingEvent
+        guard let folder = reprocess ? sourcePath : currentFolder, let scan else { return }
+        let importedFromRemovableCard = sourceIsRemovable && !reprocess
+        let selectedFilePaths = scan.sessions.filter { reprocess || selectedSessions.contains($0.index) }.flatMap(\.filePaths)
+        let finalKeywords = KeywordTags.canonicalized(keywords + [keywordDraft], using: keywordSuggestions)
+        let details = reprocess ? CreateEventPayload(
+            eventName: eventName, eventDate: DateFormatter.eventDate.string(from: eventDate),
+            destination: destination.rawValue, schoolYear: schoolYear, description: description,
+            keywords: finalKeywords, grades: selectedGrades.sorted(), allowOverwrite: false
+        ) : nil
+        let payload = ImportMediaPayload(source: sourcePath, eventFolder: folder, sessionGapMinutes: sessionGap,
+                                         sessionIndexes: selectedSessions.sorted(), eventName: eventName,
+                                         brightness: Int(jpgBrightness), selectedFilePaths: selectedFilePaths,
+                                         reprocessDetails: details)
         isImporting = true
         lastImportCheck = nil
         lastFilmcraftResult = nil
@@ -563,17 +689,30 @@ struct ImportView: View {
             outcome: nil,
             error: nil
         )
-        defer { isImporting = false }
+        defer {
+            isImporting = false
+            if reprocess {
+                self.scan = nil
+                selectedSessions = []
+            }
+        }
         if let outcome = await app.importMedia(payload, onProgress: { event in
             importProgress = event
+            if reprocess, let folder = event.eventFolder { sourcePath = folder }
         }) {
-            app.notice = "Imported \(outcome.photosImported) photos and \(outcome.videosImported) videos. Generated \(outcome.jpgsGenerated) JPGs and \(outcome.socialVideosGenerated) smaller video copies."
+            if reprocess {
+                sourcePath = outcome.eventFolder ?? outcome.source
+                keywords = finalKeywords
+                keywordDraft = ""
+            }
+            app.notice = "\(reprocess ? "Reprocessed" : "Imported") \(outcome.photosImported) photos and \(outcome.videosImported) videos. Generated \(outcome.jpgsGenerated) JPGs and \(outcome.socialVideosGenerated) smaller video copies."
             lastImportCheck = outcome.check
             lastFilmcraftResult = outcome.videosImported > 0 ? outcome.filmcraft : nil
             lastLightcraftPath = outcome.lightcraftPath
             let warnings = (outcome.check?.warnings ?? []) + outcome.failures
             if !warnings.isEmpty {
-                app.errorMessage = "Import finished with issues. Keep the source.\n\n" + warnings.prefix(8).joined(separator: "\n")
+                app.errorMessage = (reprocess ? "Reprocessing finished with issues. Review the event and its count report.\n\n" :
+                                    "Import finished with issues. Keep the source.\n\n") + warnings.prefix(8).joined(separator: "\n")
             }
             app.notifyImportFinished(eventName: eventName, outcome: outcome)
             if importedFromRemovableCard && outcome.check?.cleanupAllowed == true && !outcome.importedSources.isEmpty {
@@ -584,13 +723,13 @@ struct ImportView: View {
 
     private func cleanUpImportedMedia(_ outcome: ImportOutcome) async {
         guard let check = outcome.check, check.cleanupAllowed else { return }
-        isCleaningUpSource = true
-        cardSafetyMessage = nil
-        cardIsSafeToRemove = false
-        app.notice = "Ejecting the card — do not pull it yet."
+        beginCardCleanup(progress: SourceCleanupProgress(phase: "Checking card", message: "Reviewing the import report…"))
+        retryEjectSource = nil
+        cardCleanupDeleted = 0
+        app.notice = "Checking verified originals before deletion — do not pull the card."
         app.notifyCardSafety(
-            title: "Ejecting card",
-            message: "Deleting verified imported media and asking macOS to eject the card. Do not pull it yet."
+            title: "Checking card before deletion",
+            message: "ECC is verifying the card and archived originals before deleting. Large imports can take several minutes."
         )
         defer { isCleaningUpSource = false }
         let cleanup = SourceCleanupPayload(
@@ -598,34 +737,28 @@ struct ImportView: View {
             files: outcome.importedSources,
             importReceipt: check.reportPath
         )
-        if let result = await app.cleanupImportedMedia(cleanup) {
-            if result.ejected {
-                let failures = result.deleteFailures.count
-                cardIsSafeToRemove = true
-                cardSafetyMessage = failures == 0
-                    ? "The card was ejected. It is safe to pull."
-                    : "The card was ejected and is safe to pull. \(failures) file(s) could not be deleted."
-                app.notice = "Deleted \(result.deleted) verified file(s) and ejected the card."
-                app.notifyCardSafety(
-                    title: "Safe to pull card",
-                    message: cardSafetyMessage ?? "The card was ejected and is safe to pull."
-                )
-                sourcePath = ""
-                selectedDetectedSourcePath = ""
+        if let result = await app.cleanupImportedMedia(cleanup, onProgress: { progress in
+            cleanupProgress = progress
+            cleanupLastUpdate = Date()
+        }) {
+            cardCleanupDeleted = result.deleted
+            if result.deleted > 0 {
                 scan = nil
+                selectedSessions = []
+            }
+            if result.ejected {
+                completeCardEjection()
             } else {
-                let message = result.ejectMessage.isEmpty ? "The source was not ejected." : result.ejectMessage
-                cardIsSafeToRemove = false
-                cardSafetyMessage = "macOS did not eject the card. Do not pull it yet. \(message)"
-                app.notice = "Deleted \(result.deleted) verified file(s). \(message)"
-                app.notifyCardSafety(
-                    title: "Card is not safe to pull",
-                    message: cardSafetyMessage ?? "macOS did not eject the card. Do not pull it yet."
-                )
+                if result.deleteFailures.isEmpty && result.deleted == outcome.importedSources.count {
+                    retryEjectSource = outcome.source
+                }
+                showCardCleanupFailure(result)
             }
         } else {
             cardIsSafeToRemove = false
-            cardSafetyMessage = "Cleanup did not finish. Do not pull the card; check the error message and try again."
+            scan = nil
+            selectedSessions = []
+            cardSafetyMessage = "Cleanup did not finish. Do not pull the card. Check the error and scan the remaining files again."
             app.notifyCardSafety(
                 title: "Card is not safe to pull",
                 message: cardSafetyMessage ?? "Cleanup did not finish. Do not pull the card."
@@ -633,10 +766,121 @@ struct ImportView: View {
         }
     }
 
+    private func beginCardCleanup(progress: SourceCleanupProgress) {
+        isCleaningUpSource = true
+        cardSafetyMessage = nil
+        cardIsSafeToRemove = false
+        cleanupProgress = progress
+        cleanupStartedAt = Date()
+        cleanupLastUpdate = cleanupStartedAt
+    }
+
+    private func completeCardEjection() {
+        cardIsSafeToRemove = true
+        cardSafetyMessage = "The card was ejected. It is safe to pull."
+        app.notice = "Deleted \(cardCleanupDeleted) verified file(s) and ejected the card."
+        app.notifyCardSafety(title: "Safe to pull card", message: cardSafetyMessage ?? "")
+        retryEjectSource = nil
+        sourcePath = ""
+        selectedDetectedSourcePath = ""
+        scan = nil
+        selectedSessions = []
+    }
+
+    private func showCardCleanupFailure(_ result: SourceCleanupResult) {
+        let message = result.ejectMessage.isEmpty ? "The source was not ejected." : result.ejectMessage
+        cardIsSafeToRemove = false
+        cardSafetyMessage = "Deleted \(cardCleanupDeleted) verified file(s). \(message)"
+        if !result.deleteFailures.isEmpty {
+            app.errorMessage = "Card cleanup stopped.\n\n" + result.deleteFailures.joined(separator: "\n")
+            cardSafetyMessage = (cardSafetyMessage ?? "") + "\n" + result.deleteFailures[0]
+        }
+        app.notice = "Card cleanup needs attention. Do not pull the card."
+        app.notifyCardSafety(
+            title: "Card is not safe to pull",
+            message: "Deleted \(cardCleanupDeleted) verified file(s). \(message)"
+        )
+    }
+
+    private func retryCardEjection() async {
+        guard let source = retryEjectSource else { return }
+        beginCardCleanup(progress: SourceCleanupProgress(phase: "Ejecting card", message: "Retrying normal macOS ejection…"))
+        defer { isCleaningUpSource = false }
+        if let result = await app.ejectSource(source) {
+            if result.ejected {
+                completeCardEjection()
+            } else {
+                showCardCleanupFailure(result)
+            }
+        } else {
+            cardSafetyMessage = "Ejection did not finish. Check the error before pulling the card."
+        }
+    }
+
     private func clearCardSafetyStatus() {
         guard !isCleaningUpSource else { return }
         cardSafetyMessage = nil
         cardIsSafeToRemove = false
+        retryEjectSource = nil
+        cardCleanupDeleted = 0
+    }
+}
+
+private struct CardCleanupProgressPanel: View {
+    let progress: SourceCleanupProgress?
+    let startedAt: Date
+    let lastUpdate: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: startedAt, by: 1)) { context in
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(progress?.phase ?? "Checking card").fontWeight(.semibold)
+                    Spacer()
+                    Text(startedAt, style: .timer).monospacedDigit().foregroundStyle(.secondary)
+                }
+                if let progress, progress.phase == "Verifying originals", progress.totalBytes > 0 {
+                    let fraction = min(Double(progress.verifiedBytes) / Double(progress.totalBytes), 1)
+                    ProgressView(value: fraction).tint(.orange)
+                    HStack {
+                        Text("\(progress.current) of \(progress.total) files verified")
+                        Spacer()
+                        Text("\(byteCount(progress.verifiedBytes)) / \(byteCount(progress.totalBytes))")
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                    if let currentFile = progress.currentFile {
+                        Text(URL(fileURLWithPath: currentFile).lastPathComponent)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if context.date.timeIntervalSince(lastUpdate) > 20 {
+                        Text("Waiting for the card or archive to return the next block of data.")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                } else if let progress, progress.phase == "Deleting verified files", progress.total > 0 {
+                    ProgressView(value: Double(progress.current), total: Double(progress.total)).tint(.orange)
+                    Text("\(progress.current) of \(progress.total) files deleted")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ProgressView().tint(.orange)
+                }
+                Text(progress?.message ?? "Checking the import report…")
+                    .font(.caption).foregroundStyle(.secondary)
+                Label("Keep the card connected until ejection succeeds.", systemImage: "exclamationmark.triangle")
+                    .font(.caption.weight(.medium)).foregroundStyle(.orange)
+            }
+        }
+        .padding(12)
+        .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(.orange.opacity(0.45))
+                .allowsHitTesting(false)
+        )
+    }
+
+    private func byteCount(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }
 
@@ -719,34 +963,48 @@ private struct ImportProgressPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text(progress?.phase?.isEmpty == false ? progress?.phase ?? "Importing" : "Importing media")
-                    .fontWeight(.semibold)
-                Spacer()
-                Text(remainingTimeText).monospacedDigit().foregroundStyle(.secondary)
-            }
-            ProgressView(value: overallValue)
-                .tint(.cyan)
-            HStack {
-                Text("\(min(current, total)) of \(total) files")
-                Spacer()
-                if let speed = progress?.bytesPerSecond, speed > 0 {
-                    Text("\(ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file))/s")
+            if progress?.phase == "Creating smaller video" {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Creating smaller videos").fontWeight(.semibold)
                 }
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            if let currentFileValue {
-                ProgressView(value: currentFileValue).tint(.blue)
-                HStack {
-                    Text(progress?.currentFile.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Copying file")
-                        .lineLimit(1)
+                Text("Original media transfer finished. Compressing from the archived videos.")
+                    .font(.caption).foregroundStyle(.secondary)
+                SmallerVideoProgressView(
+                    current: progress?.current ?? 0, total: progress?.total ?? 0,
+                    currentFile: progress?.currentFile, encodedSeconds: progress?.encodedSeconds,
+                    durationSeconds: progress?.durationSeconds, message: progress?.message
+                )
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(progress?.phase?.isEmpty == false ? progress?.phase ?? "Importing" : "Importing media")
+                        .fontWeight(.semibold)
                     Spacer()
-                    Text(fileProgressText).monospacedDigit()
+                    Text(remainingTimeText).monospacedDigit().foregroundStyle(.secondary)
+                }
+                ProgressView(value: overallValue)
+                    .tint(.cyan)
+                HStack {
+                    Text("\(min(current, total)) of \(total) files")
+                    Spacer()
+                    if let speed = progress?.bytesPerSecond, speed > 0 {
+                        Text("\(ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file))/s")
+                    }
                 }
                 .font(.caption).foregroundStyle(.secondary)
-            } else if let message = progress?.message, !message.isEmpty {
-                Text(message).font(.caption).foregroundStyle(.secondary)
+                if let currentFileValue {
+                    ProgressView(value: currentFileValue).tint(.blue)
+                    HStack {
+                        Text(progress?.currentFile.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Copying file")
+                            .lineLimit(1)
+                        Spacer()
+                        Text(fileProgressText).monospacedDigit()
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                } else if let message = progress?.message, !message.isEmpty {
+                    Text(message).font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .padding(14)
@@ -779,6 +1037,70 @@ private struct ImportProgressPanel: View {
         formatter.unitsStyle = .abbreviated
         formatter.zeroFormattingBehavior = .dropAll
         return formatter.string(from: interval) ?? "a moment"
+    }
+}
+
+private struct SmallerVideoProgressView: View {
+    let current: Int
+    let total: Int
+    let currentFile: String?
+    let encodedSeconds: Double?
+    let durationSeconds: Double?
+    let message: String?
+
+    private var clip: String? {
+        guard let currentFile, !currentFile.isEmpty else { return nil }
+        return URL(fileURLWithPath: currentFile).lastPathComponent
+    }
+
+    private var completed: Int { min(max(clip == nil ? current : current - 1, 0), total) }
+
+    private var clipFraction: Double? {
+        guard clip != nil, let durationSeconds, durationSeconds > 0,
+              let encodedSeconds else { return nil }
+        return min(max(encodedSeconds / durationSeconds, 0), 1)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if total > 0 {
+                ProgressView(value: min(Double(completed) + (clipFraction ?? 0), Double(total)),
+                             total: Double(total))
+                    .tint(.cyan)
+                    .accessibilityLabel("Smaller videos")
+                Text("\(completed) of \(total) smaller videos processed")
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            } else {
+                ProgressView().tint(.cyan)
+            }
+            if let clip {
+                HStack {
+                    Text(clip).lineLimit(1)
+                    Spacer()
+                    if let clipFraction {
+                        Text("\(Int(clipFraction * 100))%").monospacedDigit()
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                if let clipFraction {
+                    ProgressView(value: clipFraction).tint(.blue)
+                        .accessibilityLabel("Current video")
+                } else {
+                    ProgressView().tint(.blue)
+                    if let encodedSeconds, encodedSeconds > 0 {
+                        Text("Encoded \(formatTime(encodedSeconds)) of video")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            } else if let message, !message.isEmpty {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func formatTime(_ seconds: Double) -> String {
+        let totalSeconds = Int(max(seconds, 0))
+        return String(format: "%d:%02d", totalSeconds / 60, totalSeconds % 60)
     }
 }
 
@@ -1276,12 +1598,15 @@ struct UtilitiesView: View {
                 if isCompressingVideos {
                     HStack {
                         ProgressView().controlSize(.small)
-                        Text("Compressing clip \(videoProgress?.current ?? 0) of \(videoProgress?.total ?? 0)")
+                        Text("Creating smaller videos").fontWeight(.semibold)
                         Spacer()
                     }
-                    Text(videoProgress?.currentFile.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).lastPathComponent }
-                         ?? videoProgress?.message ?? "Preparing video copies…")
-                        .font(.caption).foregroundStyle(.secondary)
+                    SmallerVideoProgressView(
+                        current: videoProgress?.current ?? 0, total: videoProgress?.total ?? 0,
+                        currentFile: videoProgress?.currentFile, encodedSeconds: videoProgress?.encodedSeconds,
+                        durationSeconds: videoProgress?.durationSeconds,
+                        message: videoProgress?.message ?? "Preparing video copies…"
+                    )
                 }
                 if let videoSummary { Text(videoSummary).font(.caption).textSelection(.enabled) }
             }

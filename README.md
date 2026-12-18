@@ -113,6 +113,20 @@ removable cards still offer optional cleanup after import. The app sends a
 macOS notification when an import finishes; macOS may ask for notification
 permission the first time.
 
+To organize an event folder that staff uploaded directly, choose
+**Destination → Reprocess event** on the Import page, then select the event
+folder itself. ECC scans its subfolders for photos and videos, including media
+in Finals. Review the event name, date, school year, keywords, description,
+grades and JPG brightness, then choose **Reprocess event**. ECC renames the
+folder in its current location using the standard date and name, verifies and
+moves originals into Raw/Photos and Raw/Videos with standard filenames, and
+runs the existing conversions, editing-project preparation and count checks.
+Existing ECC-generated copy folders and editing projects are excluded from
+the original-media scan. Other files stay in their original relative locations.
+The operation refuses an occupied destination name and retains already
+organized originals on subsequent runs, including when retrying after an
+interruption. No removable-media cleanup is offered for a reprocessed event.
+
 Photo imports accept JPEG (`.jpg`, `.jpeg`), HEIC/HEIF, PNG, WebP, TIFF
 (`.tif`, `.tiff`), GIF, BMP, and camera RAW files (`.cr2`, `.cr3`, `.dng`,
 `.nef`, `.arw`, `.raf`, `.orf`, `.rw2`, `.raw`), including uppercase extensions.
@@ -139,7 +153,16 @@ verified photos and videos from that import. Unchecked sessions and non-media
 files stay on the card. Before deletion, ECC checks for changes to the card's
 photo and video list, re-verifies each selected source/archive pair with
 SHA-256, and checks that its conversion still exists. A failed preflight check
-deletes nothing.
+deletes nothing. ECC reads the card and archive concurrently and displays the
+bytes and files checked, followed by a separate deletion progress bar. Large
+video imports can take several minutes to verify again.
+
+If macOS Quick Look blocks card ejection after cleanup, ECC retries normal
+ejection twice. If it remains blocked, close Quick Look previews and Finder
+windows showing the card, then choose **Retry eject** in ECC or eject the card
+in Finder. **Retry eject** only requests ejection when the verified files have
+already been deleted. Only remove the card after ejection succeeds. Cleanup
+displays the number of deleted files and details of any failure.
 
 For imports with camera RAW files, ECC prepares a native LightCraft library in
 `<Event> Catalog/<Event> LightCraft Library`, beside the Lightroom catalog.
@@ -169,8 +192,11 @@ Each new event includes **Raw/Smaller Videos**, alongside **Raw/Videos**, at the
 selected local or shared-drive destination. When preparing an existing event,
 ECC moves an earlier top-level `Smaller Videos` or `Social Videos` folder into
 `Raw/Smaller Videos` if that destination does not already exist, retaining its copies.
-Video imports automatically create compressed H.264/AAC MP4 copies there using
-the bundled encoder. Existing 1080p and smaller dimensions are kept; only larger
+Imports first copy and verify all selected originals, then automatically create
+compressed H.264/AAC MP4 copies from Raw/Videos using the bundled encoder. The
+Import page and Smaller Videos utility show progress for the batch and the
+current clip while it encodes. Card cleanup is available after the import
+checks finish. Existing 1080p and smaller dimensions are kept; only larger
 clips are resized to fit 1920×1080 landscape or 1080×1920 portrait. Video bitrate
 is capped at about 5 Mbps, plus 128 kbps per audio stream: roughly 40 MB per minute for a typical single-audio-stream clip,
 depending on the footage. Aspect ratio and orientation are preserved. Original

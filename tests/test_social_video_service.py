@@ -97,6 +97,47 @@ class SocialVideoTests(unittest.TestCase):
         self.assertEqual(summary.videos_imported, 0)
         self.assertEqual(summary.imported_sources, [])
 
+    def test_import_copies_all_originals_before_starting_video_compression(self) -> None:
+        second_video = self.root / "second.mp4"
+        second_video.write_bytes(b"second original video")
+        photo = self.root / "photo.jpg"
+        photo.write_bytes(b"original photo")
+        raw = self.event / "Raw"
+        previous = raw / "Videos/previous.mov"
+        previous.parent.mkdir(parents=True, exist_ok=True)
+        previous.write_bytes(b"previous import")
+        media = [MediaFile(path, kind, datetime.now(), path.stat().st_size)
+                 for path, kind in ((self.source, "video"), (second_video, "video"), (photo, "photo"))]
+        compressed = []
+        progress = []
+
+        def encode(source, event_folder, replace_existing=False, *, progress_callback=None):
+            self.assertEqual((raw / "Videos/Sports Day clip 001.mov").read_bytes(), self.source.read_bytes())
+            self.assertEqual((raw / "Videos/Sports Day clip 002.mp4").read_bytes(), second_video.read_bytes())
+            self.assertEqual((raw / "Photos/Sports Day 001.jpg").read_bytes(), photo.read_bytes())
+            output = self.service.destination_for(source, event_folder)
+            output.write_bytes(b"smaller video")
+            compressed.append(source.name)
+            if progress_callback:
+                progress_callback(0.5, 1.0)
+            return True
+
+        with patch.object(SocialVideoService, "create_copy", side_effect=encode):
+            result = ImportService().import_media(
+                media, self.event, self.root, Event(), event_name="Sports Day",
+                progress_callback=progress.append,
+            )
+
+        self.assertEqual(compressed, ["Sports Day clip 001.mov", "Sports Day clip 002.mp4"])
+        self.assertEqual((result.photos_imported, result.videos_imported, result.social_videos_generated), (1, 2, 2))
+        phases = [item.phase for item in progress]
+        first_compression = phases.index("Creating smaller video")
+        self.assertLess(phases.index("Originals transferred"), first_compression)
+        self.assertNotIn("Copying", phases[first_compression:])
+        self.assertTrue(any(item.encoded_seconds == 0.5 and item.duration_seconds == 1.0 for item in progress))
+        self.assertEqual(progress[-1].current, 2)
+        self.assertEqual(progress[-1].total, 2)
+
     def test_failed_rebuild_preserves_existing_staff_copy(self) -> None:
         output = self.service.destination_for(self.source, self.event)
         output.write_bytes(b"keep existing")
@@ -155,6 +196,8 @@ class SocialVideoTests(unittest.TestCase):
         self.assertEqual(result["output_bytes"], output.stat().st_size)
         self.assertLess(result["output_bytes"], result["source_bytes"])
         self.assertTrue(any(event.get("current_file") for event in events))
+        self.assertTrue(any(event.get("encoded_seconds", 0) > 0 and
+                            (event.get("duration_seconds") or 0) > 0 for event in events))
 
     def test_real_encoder_preserves_1080p_and_720p_compresses_and_keeps_audio(self) -> None:
         encoder = get_ffmpeg_exe()

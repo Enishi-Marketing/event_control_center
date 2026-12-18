@@ -19,6 +19,7 @@ from typing import Any, Callable
 from config.config import AppConfig
 from services.archive_service import ArchiveService
 from services.drive_detector import DriveDetector
+from services.event_reprocess_service import EventReprocessService
 from services.folder_service import FolderService
 from services.filmcraft_service import FilmcraftProgress, FilmcraftService, FilmcraftSummary
 from services.hero_library_service import HeroLibraryService
@@ -29,7 +30,7 @@ from services.media_count_service import MediaCountService
 from services.metadata_service import MetadataService
 from services.project_service import ProjectService
 from services.search_service import MetadataSearchRecord, MetadataSearchService
-from services.source_cleanup_service import SourceCleanupService
+from services.source_cleanup_service import SourceCleanupProgress, SourceCleanupService
 from services.social_video_service import SocialVideoProgress, SocialVideoService
 from services.sync_service import SyncService
 from services.unedited_jpg_service import UneditedJpgProgress, UneditedJpgService
@@ -224,14 +225,14 @@ def _validate_import_paths(source: Path, event_folder: Path) -> None:
             raise ValueError("Choose unimported media, not an output folder inside the event.")
 
 
-def _scan_import_selection(source: Path, payload: dict[str, Any]) -> tuple[MediaScanResult, list[MediaFile]]:
+def _scan_import_selection(source: Path, payload: dict[str, Any], *, reprocess: bool = False) -> tuple[MediaScanResult, list[MediaFile]]:
     gap_minutes = max(1, int(payload.get("session_gap_minutes", 20)))
     selected_sessions = {int(value) for value in payload.get("session_indexes", [])}
-    scan = ImportService().scan_media(source, gap_minutes)
+    scan = ImportService().scan_media(source, gap_minutes, reprocess=reprocess)
     selected_files = [
         item
         for session in scan.sessions
-        if session.index in selected_sessions
+        if reprocess or session.index in selected_sessions
         for item in session.files
     ]
     expected_paths = payload.get("selected_file_paths")
@@ -244,14 +245,41 @@ def _scan_import_selection(source: Path, payload: dict[str, Any]) -> tuple[Media
     return scan, selected_files
 
 
+def _prepare_import(payload: dict[str, Any], on_renamed: Callable[[Path], None] | None = None
+                    ) -> tuple[MediaScanResult, list[MediaFile], Path, bool]:
+    source = Path(str(payload["source"]))
+    event_folder = Path(str(payload["event_folder"]))
+    details = payload.get("reprocess_details")
+    if details is not None:
+        service = EventReprocessService()
+        source = service.validate_folder(source)
+        if source != event_folder.resolve():
+            raise ValueError("Choose the event itself as the source for reprocessing.")
+        scan, _ = _scan_import_selection(source, payload, reprocess=True)
+        scan = service.prepare(scan, details, on_renamed)
+        return scan, list(scan.files), scan.source, True
+    _validate_import_paths(source, event_folder)
+    scan, selected_files = _scan_import_selection(source, payload)
+    return scan, selected_files, event_folder, False
+
+
+def _scan_media(payload: dict[str, Any]) -> dict[str, Any]:
+    source = Path(str(payload["source"]))
+    reprocess = bool(payload.get("reprocess"))
+    if reprocess:
+        source = EventReprocessService().validate_folder(source)
+    return _scan_result(ImportService().scan_media(
+        source, max(1, int(payload.get("session_gap_minutes", 20))), reprocess=reprocess,
+    ))
+
+
 def _import_media(
     payload: dict[str, Any],
     progress_callback: Callable[[ImportProgress], None] | None = None,
 ) -> dict[str, Any]:
-    source = Path(str(payload["source"]))
-    event_folder = Path(str(payload["event_folder"]))
-    _validate_import_paths(source, event_folder)
-    scan, selected_files = _scan_import_selection(source, payload)
+    scan, selected_files, event_folder, reprocess = _prepare_import(payload)
+    source = scan.source
+    event_name = str((payload.get("reprocess_details") or payload).get("event_name", ""))
 
     service = ImportService()
     summary = service.import_media(
@@ -261,7 +289,8 @@ def _import_media(
         Event(),
         progress_callback=progress_callback,
         skipped_count=scan.skipped_count + len(scan.files) - len(selected_files),
-        event_name=str(payload.get("event_name", "")),
+        event_name=event_name,
+        reprocess=reprocess,
     )
     if progress_callback is not None:
         progress_callback(
@@ -276,18 +305,21 @@ def _import_media(
         event_folder,
         brightness=int(payload.get("brightness", 0)),
         photos=summary.imported_photos,
+        regenerate_all=reprocess,
     )
     projects = ProjectService()
-    created = projects.create_projects(event_folder, str(payload.get("event_name", "")), summary.photos_imported > 0, summary.videos_imported > 0)
+    created = projects.create_projects(event_folder, event_name, summary.photos_imported > 0, summary.videos_imported > 0)
     filmcraft = FilmcraftService().prepare(
-        event_folder, projects.filmcraft_project_path(event_folder, str(payload.get("event_name", ""))),
+        event_folder, projects.filmcraft_project_path(event_folder, event_name),
         newly_created=created.filmcraft_created,
         progress_callback=(lambda p: progress_callback(ImportProgress(p.current, p.total, message=p.message, phase="Preparing FilmCraft"))) if progress_callback else None,
     ) if summary.videos_imported else FilmcraftSummary()
     preparation_failures = created.failures + filmcraft.failures + filmcraft.proxy_problems
-    check = ImportCheckService().finalize(scan, selected_files, summary, jpg_summary, event_folder, preparation_failures)
+    check = ImportCheckService().finalize(scan, selected_files, summary, jpg_summary, event_folder,
+                                          preparation_failures, reprocess=reprocess)
     return {
         "source": str(source),
+        "event_folder": str(event_folder),
         "photos_imported": summary.photos_imported,
         "videos_imported": summary.videos_imported,
         "skipped": summary.skipped,
@@ -308,24 +340,38 @@ def _emit_stream_event(event_type: str, **values: object) -> None:
 
 
 def _stream_import_media(payload: dict[str, Any]) -> None:
-    source = Path(str(payload["source"]))
-    event_folder = Path(str(payload["event_folder"]))
     try:
-        _validate_import_paths(source, event_folder)
-        scan, selected_files = _scan_import_selection(source, payload)
-    except (OSError, ValueError) as exc:
+        scan, selected_files, event_folder, reprocess = _prepare_import(
+            payload, on_renamed=lambda folder: _emit_stream_event(
+                "progress", message="Preparing event structure…", phase="Preparing",
+                event_folder=str(folder),
+            ),
+        )
+        source = scan.source
+        event_name = str((payload.get("reprocess_details") or payload).get("event_name", ""))
+    except (OSError, ValueError, RuntimeError) as exc:
         _emit_stream_event("error", error=str(exc))
         return
 
     import_count = len(selected_files)
     jpeg_estimate = sum(item.media_type == "photo" for item in selected_files)
-    project_estimate = 1 + int(jpeg_estimate > 0) + int(
-        any(item.media_type == "video" for item in selected_files)
-    )
-    overall_total = max(import_count + jpeg_estimate + project_estimate, 1)
+    video_estimate = sum(item.media_type == "video" for item in selected_files)
+    project_estimate = int(jpeg_estimate > 0) + 2 * int(video_estimate > 0)
+    overall_total = max(import_count + video_estimate + jpeg_estimate + project_estimate, 1)
 
     def import_progress_callback(progress: ImportProgress) -> None:
-        if progress.total_bytes:
+        nonlocal video_estimate, overall_total
+        if progress.phase == "Creating smaller video":
+            video_estimate = progress.total
+            overall_total = max(import_count + video_estimate + jpeg_estimate + project_estimate, 1)
+            completed = max(progress.current - 1, 0) if progress.current_file else progress.current
+            fraction = 0.0
+            if progress.current_file and progress.duration_seconds and progress.duration_seconds > 0:
+                fraction = min(progress.encoded_seconds / progress.duration_seconds, 1.0)
+            overall_completed = import_count + completed + fraction
+        elif progress.phase == "Originals transferred":
+            overall_completed = progress.current
+        elif progress.total_bytes:
             overall_completed = max(progress.current - 1, 0) + (
                 progress.current_bytes / progress.total_bytes
             )
@@ -343,6 +389,8 @@ def _stream_import_media(payload: dict[str, Any]) -> None:
             total_bytes=progress.total_bytes,
             bytes_per_second=progress.bytes_per_second,
             phase=progress.phase,
+            encoded_seconds=progress.encoded_seconds,
+            duration_seconds=progress.duration_seconds,
             overall_completed=overall_completed,
             overall_total=overall_total,
         )
@@ -355,15 +403,18 @@ def _stream_import_media(payload: dict[str, Any]) -> None:
             current_file=str(progress.current_file) if progress.current_file else "",
             message=progress.message or "Generating JPG previews…",
             phase="Generating previews",
-            overall_completed=import_count + min(progress.current, jpeg_estimate),
+            overall_completed=import_count + video_estimate + min(
+                max(progress.current - 1, 0) if progress.current_file else progress.current, jpeg_estimate
+            ),
             overall_total=overall_total,
         )
 
     try:
         _emit_stream_event(
             "progress",
-            message="Preparing import…",
+            message="Preparing existing event…" if reprocess else "Preparing import…",
             phase="Preparing",
+            event_folder=str(event_folder),
             overall_completed=0,
             overall_total=overall_total,
         )
@@ -375,25 +426,23 @@ def _stream_import_media(payload: dict[str, Any]) -> None:
             Event(),
             progress_callback=import_progress_callback,
             skipped_count=scan.skipped_count + len(scan.files) - len(selected_files),
-            event_name=str(payload.get("event_name", "")),
+            event_name=event_name,
+            reprocess=reprocess,
         )
         jpg_service = UneditedJpgService()
         imported_photos = summary.imported_photos
-        jpeg_destination = event_folder / "Unedited JPGs" / "Photos"
-        jpeg_estimate = sum(
-            1
-            for photo in imported_photos
-            if not (jpeg_destination / f"{photo.stem}.jpg").exists()
-        )
+        jpeg_estimate = len(imported_photos)
+        video_estimate = summary.videos_imported
         has_photos = summary.photos_imported > 0
         has_videos = summary.videos_imported > 0
         project_estimate = int(has_photos) + int(has_videos) + int(has_videos)
-        overall_total = max(import_count + jpeg_estimate + project_estimate, 1)
+        overall_total = max(import_count + video_estimate + jpeg_estimate + project_estimate, 1)
         jpg_summary = jpg_service.generate_for_event(
             event_folder,
             progress_callback=jpg_progress_callback,
             brightness=int(payload.get("brightness", 0)),
             photos=imported_photos,
+            regenerate_all=reprocess,
         )
         projects_to_create = project_estimate
         if projects_to_create:
@@ -401,12 +450,12 @@ def _stream_import_media(payload: dict[str, Any]) -> None:
                 "progress",
                 message="Creating editing project files…",
                 phase="Creating projects",
-                overall_completed=import_count + jpeg_estimate,
+                overall_completed=import_count + video_estimate + jpeg_estimate,
                 overall_total=overall_total,
             )
         project_summary = ProjectService().create_projects(
             event_folder,
-            str(payload.get("event_name", "")),
+            event_name,
             has_photos,
             has_videos,
         )
@@ -414,21 +463,23 @@ def _stream_import_media(payload: dict[str, Any]) -> None:
             _emit_stream_event(
                 "progress", current=progress.current, total=progress.total,
                 message=progress.message, phase="Preparing FilmCraft",
-                overall_completed=import_count + jpeg_estimate + max(0, project_estimate - 1),
+                overall_completed=import_count + video_estimate + jpeg_estimate + max(0, project_estimate - 1),
                 overall_total=overall_total,
             )
 
         filmcraft = FilmcraftService().prepare(
-            event_folder, ProjectService().filmcraft_project_path(event_folder, str(payload.get("event_name", ""))),
+            event_folder, ProjectService().filmcraft_project_path(event_folder, event_name),
             newly_created=project_summary.filmcraft_created, progress_callback=filmcraft_progress,
         ) if has_videos else FilmcraftSummary()
         preparation_failures = project_summary.failures + filmcraft.failures + filmcraft.proxy_problems
-        check = ImportCheckService().finalize(scan, selected_files, summary, jpg_summary, event_folder, preparation_failures)
+        check = ImportCheckService().finalize(scan, selected_files, summary, jpg_summary, event_folder,
+                                              preparation_failures, reprocess=reprocess)
         outcome = {
             # Preserve the source used for this import. The UI continues to
             # monitor mounted media after an import finishes, so its selected
             # source can change before the user confirms cleanup.
             "source": str(source),
+            "event_folder": str(event_folder),
             "photos_imported": summary.photos_imported,
             "videos_imported": summary.videos_imported,
             "skipped": summary.skipped,
@@ -443,12 +494,14 @@ def _stream_import_media(payload: dict[str, Any]) -> None:
             "lightcraft_path": project_summary.lightcraft_path,
         }
     except Exception as exc:
-        _emit_stream_event("error", error=str(exc))
+        _emit_stream_event("error", error=f"Event at {event_folder}: {exc}" if reprocess else str(exc))
         return
 
     _emit_stream_event(
         "progress",
-        message="Import finished with issues. Keep the source." if check["warnings"] else "Import complete.",
+        message=("Reprocessing needs attention. Review the report." if reprocess else
+                 "Import finished with issues. Keep the source.") if check["warnings"] else
+                ("Reprocessing complete." if reprocess else "Import complete."),
         phase="Finishing",
         overall_completed=overall_total,
         overall_total=overall_total,
@@ -517,6 +570,8 @@ def _stream_generate_social_videos(payload: dict[str, Any]) -> None:
             "progress", current=progress.current, total=progress.total,
             current_file=str(progress.current_file) if progress.current_file else "",
             message=progress.message,
+            encoded_seconds=progress.encoded_seconds,
+            duration_seconds=progress.duration_seconds,
         )
 
     try:
@@ -532,18 +587,29 @@ def _stream_generate_social_videos(payload: dict[str, Any]) -> None:
     _emit_stream_event("completed", result=asdict(summary))
 
 
-def _cleanup_imported_media(payload: dict[str, Any]) -> dict[str, Any]:
+def _cleanup_imported_media(
+    payload: dict[str, Any],
+    progress_callback: Callable[[SourceCleanupProgress], None] | None = None,
+) -> dict[str, Any]:
     result = SourceCleanupService().cleanup_imported_files(
         [Path(str(path)) for path in payload.get("files", [])],
         Path(str(payload["source"])),
         Path(str(payload["import_receipt"])) if payload.get("import_receipt") else None,
+        progress_callback,
     )
-    return {
-        "deleted": result.deleted,
-        "delete_failures": result.delete_failures,
-        "ejected": result.ejected,
-        "eject_message": result.eject_message,
-    }
+    return asdict(result)
+
+
+def _stream_cleanup_imported_media(payload: dict[str, Any]) -> None:
+    def progress_callback(progress: SourceCleanupProgress) -> None:
+        _emit_stream_event("progress", progress=asdict(progress))
+
+    try:
+        result = _cleanup_imported_media(payload, progress_callback)
+    except Exception as exc:
+        _emit_stream_event("error", error=str(exc))
+        return
+    _emit_stream_event("completed", result=result)
 
 
 def _update_media_counts(payload: dict[str, Any]) -> dict[str, Any]:
@@ -641,16 +707,13 @@ def _dispatch(command: str, payload: dict[str, Any]) -> dict[str, Any]:
         "save_import_drive_priority": _save_import_drive_priority,
         "create_event": _create_event,
         "inspect_existing_event": _inspect_existing_event,
-        "scan_media": lambda values: _scan_result(
-            ImportService().scan_media(
-                Path(str(values["source"])),
-                max(1, int(values.get("session_gap_minutes", 20))),
-            )
-        ),
+        "inspect_reprocess_event": lambda values: EventReprocessService().inspect(Path(str(values["event_folder"]))),
+        "scan_media": _scan_media,
         "import_media": _import_media,
         "generate_jpgs": _generate_jpgs,
         "prepare_filmcraft": _prepare_filmcraft,
         "cleanup_imported_media": _cleanup_imported_media,
+        "eject_source": lambda values: asdict(SourceCleanupService().eject_source(Path(str(values["source"])))),
         "update_media_counts": _update_media_counts,
         "sync_google_sheets": _sync_google_sheets,
         "archive_candidates": _archive_candidates,
@@ -744,6 +807,9 @@ def main() -> None:
         payload = request.get("payload", {})
         if command == "import_media_stream":
             _stream_import_media(payload)
+            return
+        if command == "cleanup_imported_media_stream":
+            _stream_cleanup_imported_media(payload)
             return
         if command == "generate_jpgs_stream":
             _stream_generate_jpgs(payload)

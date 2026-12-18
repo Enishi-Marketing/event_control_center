@@ -10,6 +10,15 @@ struct BackendStreamProbe {
         do {
             let client = try BackendClient()
             let mode = CommandLine.arguments[1]
+            if mode == "cleanup" {
+                let payload = SourceCleanupPayload(source: "/Volumes/TestCard", files: [], importReceipt: "/tmp/report.json")
+                for try await event in try client.cleanupEvents(payload: payload) {
+                    let data = try JSONEncoder().encode(event)
+                    FileHandle.standardOutput.write(data + Data([0x0A]))
+                }
+                FileHandle.standardOutput.write(Data("finished cleanup\n".utf8))
+                return
+            }
             if mode == "real-import" {
                 let payload = ImportMediaPayload(
                     source: CommandLine.arguments[2], eventFolder: CommandLine.arguments[3],

@@ -14,10 +14,11 @@ from threading import Event
 
 from PIL import Image
 
+from services.file_publication import publish_new_file
 from services.hash_service import HashService
 from services.metadata_service import MetadataService
 from services.photo_brightness import brighten
-from services.social_video_service import SocialVideoService
+from services.social_video_service import SocialVideoProgress, SocialVideoService
 
 
 PHOTO_EXTENSIONS = {
@@ -167,6 +168,8 @@ class ImportProgress:
     total_bytes: int = 0
     bytes_per_second: float = 0.0
     phase: str = ""
+    encoded_seconds: float = 0.0
+    duration_seconds: float | None = None
 
 
 @dataclass
@@ -211,7 +214,7 @@ class ImportService:
         self.hash_service = hash_service or HashService()
         self.metadata_service = metadata_service or MetadataService()
 
-    def scan_media(self, source: Path, session_gap_minutes: int) -> MediaScanResult:
+    def scan_media(self, source: Path, session_gap_minutes: int, *, reprocess: bool = False) -> MediaScanResult:
         failures: list[str] = []
         thumbnail_failures: list[str] = []
         files: list[MediaFile] = []
@@ -221,12 +224,15 @@ class ImportService:
         if not source.exists() or not source.is_dir():
             raise FileNotFoundError(f"Source folder is not available: {source}")
 
-        for path in self._walk_source(source, failures):
+        for path in self._walk_source(source, failures, reprocess=reprocess):
             media_type = self._media_type(path)
             if media_type is None:
                 skipped_count += 1
                 if not is_system_file(path):
                     other_files.append(path)
+                continue
+            if reprocess and path.is_symlink():
+                failures.append(f"{path}: linked media cannot be moved into the event")
                 continue
 
             media_file = self._build_media_file(path, media_type, failures)
@@ -289,6 +295,8 @@ class ImportService:
         progress_callback: Callable[[ImportProgress], None] | None = None,
         skipped_count: int = 0,
         event_name: str | None = None,
+        *,
+        reprocess: bool = False,
     ) -> ImportSummary:
         summary = ImportSummary(skipped=skipped_count)
         total = len(files)
@@ -303,6 +311,7 @@ class ImportService:
             event_folder / "Raw" / "Videos",
             f"{base_name} clip",
         )
+        retained_names: set[tuple[str, str]] = set()
 
         for index, media_file in enumerate(files, start=1):
             if cancel_event.is_set():
@@ -317,32 +326,36 @@ class ImportService:
                 media_file.path,
                 current_bytes=0,
                 total_bytes=media_file.size,
-                phase="Copying",
+                phase="Organizing originals" if reprocess else "Copying",
             )
-            if media_file.media_type == "photo":
-                destination_name = self._renamed_media_name(
-                    base_name,
-                    photo_sequence,
-                    media_file.path.suffix,
-                )
-                photo_sequence += 1
-            else:
-                destination_name = self._renamed_media_name(
-                    f"{base_name} clip",
-                    video_sequence,
-                    media_file.path.suffix,
-                )
-                video_sequence += 1
+            is_photo = media_file.media_type == "photo"
+            prefix = base_name if is_photo else f"{base_name} clip"
+            archive_folder = event_folder / "Raw" / ("Photos" if is_photo else "Videos")
+            name_key = (media_file.media_type, media_file.path.stem.casefold())
+            keep_existing = (
+                reprocess and media_file.path.parent == archive_folder
+                and name_key not in retained_names
+                and re.fullmatch(rf"{re.escape(prefix)} \d{{3,}}(?:_\d+)?", media_file.path.stem) is not None
+            )
+            destination_name = media_file.path.name if keep_existing else self._renamed_media_name(
+                prefix, photo_sequence if is_photo else video_sequence, media_file.path.suffix,
+            )
+            if not keep_existing:
+                if is_photo:
+                    photo_sequence += 1
+                else:
+                    video_sequence += 1
 
             try:
-                destination = self._copy_and_verify(
-                    media_file,
-                    event_folder,
-                    destination_name,
-                    index,
-                    total,
-                    progress_callback,
-                )
+                if reprocess:
+                    destination = self._relocate_and_verify(
+                        media_file, event_folder, destination_name, keep_existing,
+                        index, total, progress_callback,
+                    )
+                else:
+                    destination = self._copy_and_verify(
+                        media_file, event_folder, destination_name, index, total, progress_callback,
+                    )
             except Exception as exc:
                 summary.failed += 1
                 summary.failures.append(f"{media_file.path}: {exc}")
@@ -352,6 +365,8 @@ class ImportService:
                 summary.failed += 1
                 summary.failures.append(f"{media_file.path}: hash verification failed")
                 continue
+            if keep_existing:
+                retained_names.add(name_key)
 
             if media_file.media_type == "photo":
                 summary.photos_imported += 1
@@ -360,30 +375,41 @@ class ImportService:
             summary.imported_sources.append(media_file.path)
             summary.imported_files.append(ImportedFile(media_file.path, destination, media_file.media_type, media_file.capture_time))
 
-            if media_file.media_type == "video" and not cancel_event.is_set():
-                self._emit_progress(
-                    progress_callback, index, total, destination,
-                    message="Compressing staff video copy (up to 1080p)…",
-                    current_bytes=media_file.size, total_bytes=media_file.size,
-                    phase="Creating smaller video",
-                )
-                try:
-                    if SocialVideoService().create_copy(destination, event_folder):
-                        summary.social_videos_generated += 1
-                except Exception as exc:
-                    summary.social_videos_failed += 1
-                    summary.failures.append(f"Smaller video copy for {destination.name}: {exc}")
-
         metadata_path = event_folder / "Data" / "metadata.json"
-        if metadata_path.exists():
+        if metadata_path.exists() and not reprocess:
             self.metadata_service.update_import_counts(
                 metadata_path,
                 summary.photos_imported,
                 summary.videos_imported,
             )
 
+        self._emit_progress(
+            progress_callback, len(summary.imported_files) + summary.failed, total, None,
+            "Original media transfer finished.", phase="Originals transferred",
+        )
+        imported_videos = [item.destination for item in summary.imported_files if item.media_type == "video"]
+        if imported_videos and not cancel_event.is_set():
+            def video_progress(progress: SocialVideoProgress) -> None:
+                if progress_callback is not None:
+                    progress_callback(ImportProgress(
+                        progress.current, progress.total, progress.current_file, progress.message,
+                        phase="Creating smaller video", encoded_seconds=progress.encoded_seconds,
+                        duration_seconds=progress.duration_seconds,
+                    ))
+
+            videos = SocialVideoService().generate_for_event(
+                event_folder, regenerate_all=reprocess, cancel_event=cancel_event,
+                progress_callback=video_progress if progress_callback else None,
+                videos=imported_videos,
+            )
+            summary.social_videos_generated = videos.generated
+            summary.social_videos_failed = videos.failed
+            summary.cancelled = summary.cancelled or videos.cancelled
+            summary.failures.extend(f"Smaller video copy for {failure}" for failure in videos.failures)
+        if cancel_event.is_set():
+            summary.cancelled = True
+
         self.write_import_log(event_folder, source, summary)
-        self._emit_progress(progress_callback, total, total, None, "Import finished.")
         return summary
 
     def write_import_log(
@@ -425,7 +451,8 @@ class ImportService:
         with log_path.open("a", encoding="utf-8") as file:
             file.write("\n".join(lines) + "\n\n")
 
-    def _walk_source(self, source: Path, failures: list[str], *, media_only: bool = False) -> list[Path]:
+    def _walk_source(self, source: Path, failures: list[str], *, media_only: bool = False,
+                     reprocess: bool = False) -> list[Path]:
         found: list[Path] = []
         for folder, directories, filenames in os.walk(
             source, onerror=lambda exc: failures.append(str(exc)), followlinks=False
@@ -442,6 +469,11 @@ class ImportService:
                 path = Path(folder) / name
                 if path.is_symlink():
                     failures.append(f"{path}: linked folder was not scanned")
+            if reprocess:
+                directories[:] = [
+                    name for name in directories
+                    if not self._is_event_output(Path(folder) / name, source)
+                ]
             for name in filenames:
                 path = Path(folder) / name
                 is_media = self._media_type(path) is not None
@@ -456,6 +488,18 @@ class ImportService:
                     if is_media:
                         failures.append(f"{path}: {exc}")
         return found
+
+    @staticmethod
+    def _is_event_output(path: Path, event_folder: Path) -> bool:
+        """Do not promote ECC conversions or editing-project contents to originals."""
+        parts = tuple(part.casefold() for part in path.relative_to(event_folder).parts)
+        if parts in {("unedited jpgs", "photos"), ("smaller videos",),
+                     ("social videos",), ("raw", "smaller videos")}:
+            return True
+        if len(parts) != 1:
+            return False
+        return any((path / f"{path.name}{suffix}").is_file()
+                   for suffix in (".lrcat", ".prproj", ".fcproj"))
 
     def _build_media_file(
         self,
@@ -626,6 +670,64 @@ class ImportService:
         except Exception:
             destination.unlink(missing_ok=True)
             raise
+
+    def _relocate_and_verify(
+        self, media_file: MediaFile, event_folder: Path, destination_name: str,
+        keep_existing: bool, current: int, total: int,
+        progress_callback: Callable[[ImportProgress], None] | None,
+    ) -> Path:
+        """Move an original atomically within the event and verify its contents."""
+        source = media_file.path
+        folder = event_folder / "Raw" / (
+            "Photos" if media_file.media_type == "photo" else "Videos"
+        )
+        if source.resolve() != source or not source.is_relative_to(event_folder):
+            raise ValueError("The original must be a regular file inside this event.")
+        folder.mkdir(parents=True, exist_ok=True)
+        if folder.resolve() != folder:
+            raise ValueError(f"Cannot organize into a linked folder: {folder}")
+        original_stat = source.stat()
+        if original_stat.st_size != media_file.size:
+            raise ValueError("The original changed since scanning. Scan again.")
+        self._emit_progress(
+            progress_callback, current, total, source, phase="Verifying original",
+            current_bytes=0, total_bytes=media_file.size,
+        )
+        digest = self.hash_service.sha256(source)
+        verified_stat = source.stat()
+        if (verified_stat.st_mtime_ns != original_stat.st_mtime_ns
+            or verified_stat.st_size != original_stat.st_size
+            or verified_stat.st_ino != original_stat.st_ino):
+            raise ValueError("The original changed during verification. Scan again.")
+
+        # Retain existing standard names when retrying an interrupted reprocess.
+        if keep_existing:
+            return source
+
+        destination = self._unique_destination(folder / destination_name)
+        if not publish_new_file(source, destination):
+            raise FileExistsError(f"Original destination already exists: {destination}")
+        try:
+            if self.hash_service.sha256(destination) != digest:
+                raise ValueError("hash verification failed")
+        except Exception as exc:
+            try:
+                if not publish_new_file(destination, source):
+                    raise FileExistsError(source)
+            except OSError as rollback:
+                raise ValueError(f"{exc}; original retained at {destination}: {rollback}") from exc
+            raise
+        # Only prune directories emptied by this move; retain sidecars and other files.
+        parent = source.parent
+        protected = {event_folder, event_folder / "Raw", event_folder / "Data", event_folder / "Finals",
+                     event_folder / "Raw" / "Photos", event_folder / "Raw" / "Videos"}
+        while parent not in protected:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+        return destination
 
     def _copy_with_progress(
         self,

@@ -23,7 +23,7 @@ from services.keyword_service import KeywordVocabulary, keyword_key
 from services.metadata_service import MetadataService
 from services.project_service import ProjectCreationSummary, ProjectService
 from services.search_service import MetadataSearchService
-from services.source_cleanup_service import SourceCleanupResult, SourceCleanupService
+from services.source_cleanup_service import SourceCleanupProgress, SourceCleanupResult, SourceCleanupService
 from services.unedited_jpg_service import (
     UneditedJpgProgress,
     UneditedJpgService,
@@ -897,7 +897,10 @@ class ImportTab(ttk.Frame):
 
     def _source_cleanup_worker(self, files: list[Path], source: Path, receipt: Path) -> None:
         try:
-            result = self.source_cleanup_service.cleanup_imported_files(files, source, receipt)
+            result = self.source_cleanup_service.cleanup_imported_files(
+                files, source, receipt,
+                progress_callback=lambda progress: self.worker_queue.put(("source_cleanup_progress", progress)),
+            )
             self.worker_queue.put(("source_cleanup_success", result))
         except Exception as exc:
             self.worker_queue.put(("source_cleanup_error", str(exc)))
@@ -954,6 +957,19 @@ class ImportTab(ttk.Frame):
             self._set_busy(False)
             self._set_progress_active(False)
             self._show_error("Import Failed", str(payload))
+        elif message == "source_cleanup_progress" and isinstance(payload, SourceCleanupProgress):
+            self._set_status(payload.phase)
+            self.progress_bar.configure(maximum=max(payload.total, 1), value=payload.current)
+            self.current_file_var.set(payload.message)
+            self.transfer_speed_var.set("")
+            if payload.total_bytes > 0:
+                self.file_progress_bar.configure(maximum=payload.total_bytes, value=payload.verified_bytes)
+                self.current_file_detail_var.set(
+                    f"{self._format_bytes(payload.verified_bytes)} of {self._format_bytes(payload.total_bytes)} verified"
+                )
+            else:
+                self.file_progress_bar.configure(value=0, maximum=100)
+                self.current_file_detail_var.set(f"{payload.current} of {payload.total} files" if payload.total else "")
         elif message == "source_cleanup_success" and isinstance(
             payload, SourceCleanupResult
         ):
@@ -966,6 +982,20 @@ class ImportTab(ttk.Frame):
             self._show_error("Delete and Eject Failed", str(payload))
 
     def _update_import_progress(self, progress: ImportProgress) -> None:
+        if progress.phase == "Creating smaller video":
+            completed = max(progress.current - 1, 0) if progress.current_file else progress.current
+            duration = progress.duration_seconds or 0
+            fraction = min(progress.encoded_seconds / duration, 1) if duration else 0
+            self.progress_bar.configure(maximum=max(progress.total, 1), value=completed + fraction)
+            self.file_progress_bar.configure(value=fraction * 100, maximum=100)
+            self.current_file_var.set(progress.current_file.name if progress.current_file else progress.message)
+            detail = f"{completed} of {progress.total} smaller videos processed"
+            if duration and progress.current_file:
+                detail += f" · {fraction * 100:.0f}% of current video"
+            self.current_file_detail_var.set(detail)
+            self.transfer_speed_var.set("")
+            self._set_status("Creating smaller videos from archived originals...")
+            return
         self.progress_bar.configure(
             maximum=max(progress.total, 1),
             value=progress.current,

@@ -83,8 +83,13 @@ and packaging (first confirm that the SDK path exists):
 export ECC_SWIFT_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX15.2.sdk
 ```
 
-The build check below also honors that override. On another Mac, use its
-validated toolchain; do not assume that this SDK path exists.
+The build check and staff preparation command honor that override. On another
+Mac, use its validated toolchain; do not assume that this SDK path exists.
+
+For a staff update, run `git diff --check` and then the preparation command in
+step 4, which runs the Python tests and production build. For a source-only
+release, run the checks below. A source-only release does not require a version
+bump.
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
@@ -102,9 +107,6 @@ Swift compilation, `sips`, and signing tools may need access to normal macOS
 caches or Keychain. If sandbox access is denied, request a scoped rerun of the
 specific command. Do not treat a sandbox-induced test failure as a passing test.
 Stop before remote release writes if required checks remain failed or unverified.
-
-For a staff update, follow the packaging checks in step 4 before committing or
-pushing release work. For a source-only change, a version bump is not mandatory.
 
 ## 3. Commit and push source (only after a release instruction)
 
@@ -140,20 +142,20 @@ Never reuse a published version or replace assets in an existing published
 release by default. Set `RELEASE_REPOSITORY` explicitly; if it differs from the
 source repository, inspect that repository's visibility and permissions too.
 
-For the existing no-fee staff distribution, choose the appropriate bump:
+Run this from a checkout containing the intended release source. Use an isolated
+copy if the working tree contains unrelated changes. Replace `X.Y.Z` with the
+reviewed release version:
 
 ```bash
 export RELEASE_REPOSITORY='Enishi-Marketing/event_control_center'
-scripts/release_macos_app.sh patch
-scripts/prepare_github_release.sh
+scripts/prepare_staff_release.sh --version X.Y.Z
 ```
 
-`release_macos_app.sh` changes `VERSION` and calls `package_staff_dmg.sh`; it
-does not commit, push, create a GitHub Release, or deploy. Use `minor`, `major`,
-or `--version X.Y.Z` instead of `patch` when appropriate. If the intended new
-version was already set but remains unpublished, use
-`scripts/package_staff_dmg.sh` without bumping again. Confirm the build
-succeeded and `VERSION` matches the intended source commit.
+The command runs the Python tests, sets or reuses `VERSION`, packages the app,
+and signs and verifies the release assets. It prints a short result per step and
+keeps detailed logs under `build/staff-release-vX.Y.Z.*`. If signing fails after
+a successful build, retry with the same version. Commit, push, tag, and publish
+separately using steps 3 and 5.
 
 The build packages the Python backend with PyInstaller, compiles Swift in
 release mode, bundles Sparkle and project templates, signs the app ad hoc,
@@ -163,24 +165,13 @@ distributed disk image on a staff Mac. Record if that test is unavailable.
 Optional notarization follows `README.md`; do not select it or submit a build
 to Apple without authorization for that distribution path.
 
-`prepare_github_release.sh` checks the embedded feed destination and signs the
-DMG and appcast with the existing Sparkle Keychain key. Never export the
-private key into the repository or invent a replacement key. If it is missing
-or Keychain access is unavailable, stop and report the blocker.
-
-Before publication, verify the staged files and checksum:
-
-```bash
-VERSION="$(tr -d '[:space:]' < VERSION)"
-DMG_NAME="Event.Control.Center.v${VERSION}.dmg"
-(cd build/github-release && shasum -a 256 -c "$DMG_NAME.sha256")
-cat build/github-release/appcast.xml
-```
-
-Check that the appcast names the intended version and exact destination asset
-URL. Ensure the packaged source and `VERSION` have been committed and pushed
-by step 3; do not upload a build containing unrelated or uncommitted code.
-Build assets stay ignored in `build/` and `dist/`.
+The command uses `prepare_github_release.sh` to sign the DMG and appcast with
+the existing Sparkle Keychain key. It verifies the checksum, appcast version,
+download URL, and both signatures against the app's public key before placing
+the assets in `build/github-release`. If the key is missing or Keychain access
+is unavailable, stop and report the blocker. Keep the private key in Keychain.
+Ensure the packaged source and `VERSION` match the commit pushed in step 3
+before uploading the assets. Build assets stay ignored in `build/` and `dist/`.
 
 ## 5. Tag and publish (explicit staff publication authorization required)
 
@@ -189,6 +180,8 @@ For source and assets in the same repository, create an annotated local tag
 at the exact validated commit and push that tag explicitly:
 
 ```bash
+VERSION="$(tr -d '[:space:]' < VERSION)"
+DMG_NAME="Event.Control.Center.v${VERSION}.dmg"
 git tag -a "v$VERSION" <validated-commit-sha> -m "Release $VERSION"
 git push origin "refs/tags/v$VERSION"
 ```

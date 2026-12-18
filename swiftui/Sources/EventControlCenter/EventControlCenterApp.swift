@@ -30,7 +30,31 @@ final class EventControlCenterDelegate: NSObject, NSApplicationDelegate, UNUserN
     private var updaterController: SPUStandardUpdaterController?
 
     func checkForUpdates() {
-        updaterController?.checkForUpdates(nil)
+        guard let controller = updaterController else {
+            showUpdateStatus("Updates Unavailable", detail: "Open the installed staff app to check for updates.")
+            return
+        }
+        guard controller.updater.canCheckForUpdates else {
+            if controller.updater.sessionInProgress {
+                showUpdateStatus("Update in Progress", detail: "Event Control Center is already checking for or preparing an update in the background.")
+            } else {
+                showUpdateStatus("Update Check Unavailable", detail: "Try again after Event Control Center finishes starting.")
+            }
+            return
+        }
+        controller.checkForUpdates(nil)
+    }
+
+    private func showUpdateStatus(_ title: String, detail: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: "OK")
+        if let window = NSApp.keyWindow {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -114,22 +138,23 @@ final class AppState: ObservableObject {
         }
     }
 
-    func inspectExistingEvent(folder: String) async -> ExistingEventInfo? {
+    func inspectExistingEvent(folder: String, reprocess: Bool = false) async -> ExistingEventInfo? {
         struct Payload: Codable { let eventFolder: String }
         var result: ExistingEventInfo?
         await perform(showSuccess: false) {
             result = try await self.request(
-                "inspect_existing_event", payload: Payload(eventFolder: folder)
+                reprocess ? "inspect_reprocess_event" : "inspect_existing_event",
+                payload: Payload(eventFolder: folder)
             )
         }
         return result
     }
 
-    func scan(source: String, gap: Int) async -> MediaScan? {
-        struct Payload: Codable { let source: String; let sessionGapMinutes: Int }
+    func scan(source: String, gap: Int, reprocess: Bool = false) async -> MediaScan? {
+        struct Payload: Codable { let source: String; let sessionGapMinutes: Int; let reprocess: Bool }
         var result: MediaScan?
         await perform(showSuccess: false) {
-            result = try await self.request("scan_media", payload: Payload(source: source, sessionGapMinutes: gap))
+            result = try await self.request("scan_media", payload: Payload(source: source, sessionGapMinutes: gap, reprocess: reprocess))
         }
         return result
     }
@@ -198,10 +223,34 @@ final class AppState: ObservableObject {
         }
     }
 
-    func cleanupImportedMedia(_ payload: SourceCleanupPayload) async -> SourceCleanupResult? {
+    func cleanupImportedMedia(
+        _ payload: SourceCleanupPayload,
+        onProgress: @escaping (SourceCleanupProgress) -> Void
+    ) async -> SourceCleanupResult? {
         var result: SourceCleanupResult?
         await perform(showSuccess: false) {
-            result = try await self.request("cleanup_imported_media", payload: payload)
+            guard let client = self.client else {
+                throw BackendError.unavailable("The Python backend is unavailable.")
+            }
+            for try await event in try client.cleanupEvents(payload: payload) {
+                if let progress = event.progress { onProgress(progress) }
+                if event.type == "error" {
+                    throw BackendError.failed(event.error ?? "Card cleanup failed.")
+                }
+                if event.type == "completed" { result = event.result }
+            }
+            guard result != nil else {
+                throw BackendError.failed("Card cleanup stopped before returning a result.")
+            }
+        }
+        return result
+    }
+
+    func ejectSource(_ source: String) async -> SourceCleanupResult? {
+        struct Payload: Codable { let source: String }
+        var result: SourceCleanupResult?
+        await perform(showSuccess: false) {
+            result = try await self.request("eject_source", payload: Payload(source: source))
         }
         return result
     }

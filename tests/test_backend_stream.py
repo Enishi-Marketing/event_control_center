@@ -14,6 +14,16 @@ from pathlib import Path
 BACKEND = r'''
 import json, sys, time
 request = json.load(sys.stdin)
+if request["command"] == "cleanup_imported_media_stream":
+    print(json.dumps({"type": "progress", "progress": {
+        "phase": "Verifying originals", "message": "Checking SHA-256",
+        "current": 1, "total": 2, "current_file": "photo.JPG",
+        "verified_bytes": 5000000000, "total_bytes": 10000000000,
+    }}), flush=True)
+    print(json.dumps({"type": "completed", "result": {
+        "deleted": 2, "delete_failures": [], "ejected": True, "eject_message": "Ejected"
+    }}), flush=True)
+    sys.exit()
 mode = request["payload"]["mode"]
 progress = {"type": "progress", "message": "Video — 園"}
 completed = {"type": "completed"}
@@ -83,6 +93,17 @@ class BackendStreamTests(unittest.TestCase):
 
     def test_stream_finishes_after_backend_exits(self) -> None:
         self.assert_completed("normal")
+
+    def test_cleanup_stream_preserves_large_byte_counts_and_ejection_result(self) -> None:
+        result = self.run_probe("cleanup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[-1], "finished cleanup")
+        progress, completed = [json.loads(line) for line in lines[:-1]]
+        self.assertEqual(progress["progress"]["verifiedBytes"], 5000000000)
+        self.assertEqual(progress["progress"]["totalBytes"], 10000000000)
+        self.assertEqual(completed["result"]["deleted"], 2)
+        self.assertTrue(completed["result"]["ejected"])
 
     def test_split_json_and_utf8_are_preserved(self) -> None:
         self.assert_completed("split")
@@ -173,6 +194,11 @@ class BackendStreamTests(unittest.TestCase):
             self.assertTrue(original.is_file())
             self.assertEqual(json.loads(metadata.read_text())["video_count"], 1)
             self.assertEqual(len(list((event / "Raw/Smaller Videos").glob("*.mp4"))), 1)
+            progress = [entry for entry in events if entry.get("phase") == "Creating smaller video"]
+            self.assertTrue(any((entry.get("encodedSeconds") or 0) > 0 and
+                                (entry.get("durationSeconds") or 0) > 0 for entry in progress))
+            phases = [entry.get("phase") for entry in events]
+            self.assertLess(phases.index("Originals transferred"), phases.index("Creating smaller video"))
 
 
 if __name__ == "__main__":

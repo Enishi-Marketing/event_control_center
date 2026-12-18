@@ -26,32 +26,47 @@ class ImportCheckService:
         self, scan: MediaScanResult, selected_files: Sequence[MediaFile], summary: ImportSummary,
         jpgs: UneditedJpgSummary, event_folder: Path,
         preparation_failures: list[str] | None = None,
+        *, reprocess: bool = False,
     ) -> dict[str, object]:
         warnings: list[str] = []
         if preparation_failures:
-            warnings.append("Editing-project preparation needs attention. Keep the source and review the project results.")
+            warnings.append("Editing-project preparation needs attention. Review the project results." if reprocess else
+                            "Editing-project preparation needs attention. Keep the source and review the project results.")
         scanner = ImportService()
         read_failures = list(scan.failures)
-        current_files = [p for p in scanner._walk_source(scan.source, read_failures) if not is_system_file(p)]
+        current_files = [
+            p for p in scanner._walk_source(scan.source, read_failures, reprocess=reprocess)
+            if not is_system_file(p)
+        ]
         current_media = {p for p in current_files if scanner._media_type(p) is not None}
         other_files = [p for p in current_files if p not in current_media]
         scanned_media = {item.path for item in scan.files}
         selected_paths = {item.path for item in selected_files}
         imported_paths = {item.source for item in summary.imported_files}
-        unselected_files = sorted(current_media - selected_paths)
+        destinations = {item.destination for item in summary.imported_files}
+        expected_media = scanned_media
+        if reprocess:
+            expected_media = (scanned_media - imported_paths) | destinations
+        unselected_files = sorted(current_media - (expected_media if reprocess else selected_paths))
         unimported_files = sorted(selected_paths - imported_paths)
         selected_count = len(selected_files)
-        if current_media != scanned_media:
-            warnings.append("Photos or videos on the source changed during import. Scan again before deleting anything.")
+        if current_media != expected_media:
+            warnings.append("Photos or videos changed during processing. Scan again and review the event." if reprocess else
+                            "Photos or videos on the source changed during import. Scan again before deleting anything.")
         if any(p.is_symlink() for p in current_media):
-            warnings.append("The source contains linked photos or videos. Keep the source and review those files manually.")
+            warnings.append("The event contains linked photos or videos. Review those files manually." if reprocess else
+                            "The source contains linked photos or videos. Keep the source and review those files manually.")
         missing_originals = []
+        scanned_sizes = {item.path: item.size for item in selected_files}
         for item in summary.imported_files:
-            if (not item.destination.is_file() or not item.source.is_file()
-                or item.destination.stat().st_size != item.source.stat().st_size):
+            expected_size = scanned_sizes[item.source] if reprocess else (
+                item.source.stat().st_size if item.source.is_file() else -1
+            )
+            if not item.destination.is_file() or item.destination.stat().st_size != expected_size:
                 missing_originals.append(str(item.destination))
         if missing_originals:
-            warnings.append(f"{len(missing_originals)} original copy/copies are missing or have a different size. Keep the source.")
+            message = "Review the event." if reprocess else "Keep the source."
+            warnings.append(f"{len(missing_originals)} original copy/copies are missing or have a different size. {message}")
         missing_photos: list[str] = []
         missing_videos: list[str] = []
         raw_photos = summary.imported_photos
@@ -85,7 +100,8 @@ class ImportCheckService:
         if collisions:
             warnings.append(f"{len(collisions)} photo filename collision(s) prevent a separate JPG for each original.")
         if jpgs.failed or jpgs.cancelled or summary.social_videos_failed:
-            warnings.append("Some conversions failed or were cancelled. Keep the source and review the report.")
+            warnings.append("Some conversions failed or were cancelled. Review the report." if reprocess else
+                            "Some conversions failed or were cancelled. Keep the source and review the report.")
 
         records = []
         for imported in summary.imported_files:
@@ -104,7 +120,7 @@ class ImportCheckService:
         report_dir = event_folder / "Data" / "Import Checks"
         report_dir.mkdir(parents=True, exist_ok=True)
         report_path = report_dir / f"{uuid4().hex}.json"
-        cleanup_allowed = bool(records) and not warnings and selected_paths == imported_paths
+        cleanup_allowed = not reprocess and bool(records) and not warnings and selected_paths == imported_paths
         check = {
             "source_file_count": len(current_media),
             "source_photo_count": sum(scanner._media_type(p) == "photo" for p in current_media),
@@ -119,6 +135,7 @@ class ImportCheckService:
         }
         report = {
             "version": 2, "source": str(scan.source.resolve()),
+            "reprocessed": reprocess,
             "event_folder": str(event_folder.resolve()), "check": check,
             "records": records,
             "source_media": sorted(str(p.relative_to(scan.source)) for p in current_media),

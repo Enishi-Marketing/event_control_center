@@ -108,6 +108,10 @@ struct BackendClient {
         try streamEvents("import_media_stream", payload: payload)
     }
 
+    func cleanupEvents(payload: SourceCleanupPayload) throws -> AsyncThrowingStream<SourceCleanupStreamEvent, Error> {
+        try streamEvents("cleanup_imported_media_stream", payload: payload)
+    }
+
     func jpgEvents<Payload: Encodable>(
         payload: Payload
     ) throws -> AsyncThrowingStream<JPGStreamEvent, Error> {

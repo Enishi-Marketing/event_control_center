@@ -1,10 +1,12 @@
 """Create compressed staff download copies while preserving event originals."""
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
@@ -35,6 +37,8 @@ class SocialVideoProgress:
     total: int
     current_file: Path | None = None
     message: str = ""
+    encoded_seconds: float = 0.0
+    duration_seconds: float | None = None
 
 
 @dataclass
@@ -66,27 +70,40 @@ class SocialVideoService:
         self, event_folder: Path, regenerate_all: bool = False,
         cancel_event: Event | None = None,
         progress_callback: Callable[[SocialVideoProgress], None] | None = None,
+        *,
+        videos: Sequence[Path] | None = None,
     ) -> SocialVideoSummary:
         # Import here to share the scanner's extension set without a module cycle.
         from services.importer import VIDEO_EXTENSIONS, is_system_file
 
         if not (event_folder / "Raw").is_dir():
             raise ValueError("Choose an event folder containing its Raw folder.")
-        self.prepare_folder(event_folder)
-        sources = sorted(
-            (path for path in (event_folder / "Raw" / "Videos").rglob("*")
-             if path.is_file() and not is_system_file(path) and path.suffix.casefold() in VIDEO_EXTENSIONS),
-            key=lambda path: str(path).casefold(),
-        )
+        if videos is None:
+            self.prepare_folder(event_folder)
+            sources = sorted(
+                (path for path in (event_folder / "Raw" / "Videos").rglob("*")
+                 if path.is_file() and not is_system_file(path) and path.suffix.casefold() in VIDEO_EXTENSIONS),
+                key=lambda path: str(path).casefold(),
+            )
+        else:
+            sources = list(videos)
         summary = SocialVideoSummary()
         for index, source in enumerate(sources, start=1):
             if cancel_event is not None and cancel_event.is_set():
                 summary.cancelled = True
                 break
-            if progress_callback:
-                progress_callback(SocialVideoProgress(index, len(sources), source, "Compressing staff download copy…"))
+            def report(encoded: float = 0.0, duration: float | None = None) -> None:
+                if progress_callback is not None:
+                    progress_callback(SocialVideoProgress(
+                        index, len(sources), source, "Compressing archived video…", encoded, duration,
+                    ))
+
+            report()
             try:
-                if self.create_copy(source, event_folder, regenerate_all):
+                if self.create_copy(
+                    source, event_folder, regenerate_all,
+                    progress_callback=report if progress_callback else None,
+                ):
                     summary.generated += 1
                     summary.source_bytes += source.stat().st_size
                     summary.output_bytes += self.destination_for(source, event_folder).stat().st_size
@@ -109,7 +126,10 @@ class SocialVideoService:
         name = f"{relative.name}.mp4" if relative.suffix.casefold() != ".mp4" else relative.name
         return event_folder / SMALLER_VIDEO_FOLDER / relative.parent / name
 
-    def create_copy(self, source: Path, event_folder: Path, replace_existing: bool = False) -> bool:
+    def create_copy(
+        self, source: Path, event_folder: Path, replace_existing: bool = False,
+        *, progress_callback: Callable[[float, float | None], None] | None = None,
+    ) -> bool:
         """Publish a complete compressed copy atomically, preserving originals."""
         self.prepare_folder(event_folder)
         destination = self.destination_for(source, event_folder)
@@ -121,17 +141,24 @@ class SocialVideoService:
 
         with tempfile.TemporaryDirectory(prefix=".social-video-", dir=destination_folder) as workdir:
             staged = Path(workdir) / "output.mp4"
-            completed = subprocess.run(
-                [get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin",
-                 "-noautorotate", "-i", str(source), "-map", "0:v:0", "-map", "0:a?",
-                 "-vf", DOWNLOAD_SCALE, "-c:v", "libx264", "-preset", "medium",
-                 "-crf", "23", "-maxrate", VIDEO_BITRATE_LIMIT, "-bufsize", "10M",
-                 "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-c:a", "aac", "-b:a", AUDIO_BITRATE,
-                 "-movflags", "+faststart", "-map_metadata", "-1", str(staged)],
-                capture_output=True, text=True,
-            )
-            if completed.returncode:
-                detail = (completed.stderr or completed.stdout).strip()
+            command = [get_ffmpeg_exe(), "-hide_banner", "-loglevel",
+                       "info" if progress_callback else "error", "-nostdin"]
+            if progress_callback:
+                command += ["-nostats", "-stats_period", "0.5", "-progress", "pipe:1"]
+            command += [
+                "-noautorotate", "-i", str(source), "-map", "0:v:0", "-map", "0:a?",
+                "-vf", DOWNLOAD_SCALE, "-c:v", "libx264", "-preset", "medium",
+                "-crf", "23", "-maxrate", VIDEO_BITRATE_LIMIT, "-bufsize", "10M",
+                "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-c:a", "aac", "-b:a", AUDIO_BITRATE,
+                "-movflags", "+faststart", "-map_metadata", "-1", str(staged),
+            ]
+            if progress_callback:
+                returncode, detail = self._encode_with_progress(command, progress_callback)
+            else:
+                completed = subprocess.run(command, capture_output=True, text=True)
+                returncode = completed.returncode
+                detail = (completed.stderr or completed.stdout or "").strip()
+            if returncode:
                 raise RuntimeError(detail or "The encoder could not compress this video.")
             if not staged.is_file() or staged.stat().st_size == 0:
                 raise RuntimeError("The video converter did not produce a complete MP4.")
@@ -145,3 +172,39 @@ class SocialVideoService:
                 return False
             record_proxy(event_folder, source, destination, original_identity, proxy_identity)
         return True
+
+    @staticmethod
+    def _encode_with_progress(
+        command: list[str], progress_callback: Callable[[float, float | None], None],
+    ) -> tuple[int, str]:
+        """Read FFmpeg's time-based progress and input duration without another probe."""
+        diagnostics: deque[str] = deque(maxlen=30)
+        duration: float | None = None
+        encoded = 0.0
+        with subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+        ) as process:
+            try:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    line = line.strip()
+                    match = re.search(r"\bDuration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", line)
+                    if match and duration is None:
+                        hours, minutes, seconds = match.groups()
+                        duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                        progress_callback(encoded, duration)
+                    if line.startswith("out_time_us="):
+                        try:
+                            encoded = max(encoded, int(line.split("=", 1)[1]) / 1_000_000)
+                        except ValueError:
+                            pass  # Some encoders initially report N/A.
+                    elif line.startswith("progress="):
+                        progress_callback(encoded, duration)
+                    elif line and not re.match(r"^\w+=", line):
+                        diagnostics.append(line)
+                return process.wait(), "\n".join(diagnostics)
+            except BaseException:
+                if process.poll() is None:
+                    process.kill()
+                raise

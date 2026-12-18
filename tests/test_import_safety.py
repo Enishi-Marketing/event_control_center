@@ -74,6 +74,85 @@ class ImportSafetyTests(unittest.TestCase):
         self.assertTrue(all(item.destination.is_file() for item in summary.imported_files))
         self.assertEqual(json.loads(self.metadata.read_text())["description"], "Keep this")
 
+    def test_eject_retry_does_not_repeat_deletion_or_change_archive(self):
+        scan, summary, check = self.ready()
+        service = SourceCleanupService()
+        with patch.object(service, "ejectable_mount", return_value=self.source), patch(
+            "services.source_cleanup_service.platform.system", return_value="Darwin"
+        ), patch(
+            "services.source_cleanup_service.subprocess.run",
+            side_effect=[
+                subprocess.CompletedProcess(
+                    [], 1, stdout="",
+                    stderr="Unmount was dissented by PID 42 (/System/QuickLookUIService)",
+                ),
+                subprocess.CompletedProcess([], 0, stdout="Disk ejected", stderr=""),
+            ],
+        ) as run, patch("services.source_cleanup_service.time.sleep"):
+            result = service.cleanup_imported_files(
+                summary.imported_sources, self.source, Path(check["report_path"])
+            )
+
+        self.assertTrue(result.ejected)
+        self.assertEqual(result.deleted, 2)
+        self.assertEqual(result.delete_failures, [])
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(all(not item.path.exists() for item in scan.files))
+        for item in summary.imported_files:
+            self.assertEqual(item.destination.read_bytes(), b"original " + item.source.name.encode())
+
+    def test_cleanup_reports_bytes_and_files_before_deleting_or_ejecting(self):
+        _, summary, check = self.ready()
+        service = SourceCleanupService()
+        progress = []
+        expected_bytes = sum(path.stat().st_size * 2 for path in summary.imported_sources)
+
+        def record(update):
+            progress.append(update)
+            if update.phase == "Verifying originals":
+                self.assertTrue(all(path.exists() for path in summary.imported_sources))
+
+        with patch.object(service, "ejectable_mount", return_value=self.source), patch.object(
+            service, "_eject", return_value=(True, "Ejected")
+        ) as eject:
+            result = service.cleanup_imported_files(
+                summary.imported_sources, self.source, Path(check["report_path"]), record,
+            )
+
+        self.assertTrue(result.ejected)
+        self.assertEqual(result.deleted, 2)
+        self.assertEqual(progress[0].phase, "Checking card")
+        verification = [update for update in progress if update.phase == "Verifying originals"]
+        self.assertEqual(verification[-1].current, 2)
+        self.assertEqual(verification[-1].verified_bytes, expected_bytes)
+        self.assertEqual(verification[-1].total_bytes, expected_bytes)
+        self.assertEqual([update.verified_bytes for update in verification],
+                         sorted(update.verified_bytes for update in verification))
+        self.assertEqual([update.current for update in progress if update.phase == "Deleting verified files"], [0, 1, 2])
+        self.assertEqual(progress[-1].phase, "Ejecting card")
+        eject.assert_called_once()
+
+    def test_card_changed_during_long_verification_blocks_all_deletion(self):
+        _, summary, check = self.ready()
+        service = SourceCleanupService()
+
+        def change_card(update):
+            if update.phase == "Verifying originals" and update.current == update.total:
+                (self.source / "new.HEIC").write_bytes(b"new photo")
+
+        with patch.object(service, "ejectable_mount", return_value=self.source), patch.object(
+            service, "_eject"
+        ) as eject:
+            result = service.cleanup_imported_files(
+                summary.imported_sources, self.source, Path(check["report_path"]), change_card,
+            )
+
+        self.assertFalse(result.ejected)
+        self.assertEqual(result.deleted, 0)
+        self.assertIn("source changed", result.delete_failures[0])
+        self.assertTrue(all(path.exists() for path in summary.imported_sources))
+        eject.assert_not_called()
+
     def test_unconvertible_photos_stay_in_raw_and_block_cleanup(self):
         scan, files, summary = self.import_files(("photo.PSD", "camera.RAW"))
         with patch.object(UneditedJpgService, "_create_jpeg", side_effect=RuntimeError("Unsupported image")):

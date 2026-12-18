@@ -614,9 +614,14 @@ class UtilitiesTab(ttk.Frame):
     def _handle_worker_message(self, message: str, payload: object) -> None:
         if message == "video_progress" and isinstance(payload, SocialVideoProgress):
             completed = payload.current - 1 if payload.current_file else payload.current
-            self.progress_bar.configure(maximum=max(payload.total, 1), value=completed)
-            self.current_file_var.set(payload.current_file.name if payload.current_file else payload.message)
-            self._set_status(f"Compressing video {payload.current} / {payload.total}")
+            duration = payload.duration_seconds or 0
+            fraction = min(payload.encoded_seconds / duration, 1) if duration else 0
+            self.progress_bar.configure(maximum=max(payload.total, 1), value=completed + fraction)
+            detail = payload.current_file.name if payload.current_file else payload.message
+            if duration and payload.current_file:
+                detail += f" ({fraction * 100:.0f}%)"
+            self.current_file_var.set(detail)
+            self._set_status(f"Smaller videos: {completed} / {payload.total} processed")
         elif message == "video_success" and isinstance(payload, SocialVideoSummary):
             self._set_busy(False)
             summary = (f"Videos: {payload.generated} created, {payload.skipped} unchanged, {payload.failed} failed. "

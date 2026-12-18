@@ -26,6 +26,7 @@ enum ImportDestination: String, CaseIterable, Identifiable, Codable {
     case googleDrive = "Google Drive"
     case local = "Local Events Folder"
     case existingEvent = "Existing event"
+    case reprocessEvent = "Reprocess event"
 
     var id: String { rawValue }
 }
@@ -188,6 +189,10 @@ struct ExistingEventInfo: Codable {
     let eventFolder: String
     let eventName: String
     let eventDate: String
+    let schoolYear: String?
+    let description: String?
+    let keywords: [String]?
+    let grades: [String]?
 }
 
 struct MediaSessionInfo: Codable, Identifiable {
@@ -258,10 +263,12 @@ struct ImportMediaPayload: Codable {
     let eventName: String
     let brightness: Int
     let selectedFilePaths: [String]
+    var reprocessDetails: CreateEventPayload? = nil
 }
 
 struct ImportOutcome: Codable {
     let source: String
+    let eventFolder: String?
     let photosImported: Int
     let videosImported: Int
     let skipped: Int
@@ -330,6 +337,9 @@ struct ImportStreamEvent: Codable {
     let overallTotal: Double?
     let outcome: ImportOutcome?
     let error: String?
+    var eventFolder: String? = nil
+    var encodedSeconds: Double? = nil
+    var durationSeconds: Double? = nil
 }
 
 struct SourceCleanupPayload: Codable {
@@ -343,6 +353,23 @@ struct SourceCleanupResult: Codable {
     let deleteFailures: [String]
     let ejected: Bool
     let ejectMessage: String
+}
+
+struct SourceCleanupProgress: Codable {
+    let phase: String
+    let message: String
+    var current: Int = 0
+    var total: Int = 0
+    var currentFile: String? = nil
+    var verifiedBytes: Int64 = 0
+    var totalBytes: Int64 = 0
+}
+
+struct SourceCleanupStreamEvent: Codable {
+    let type: String
+    let progress: SourceCleanupProgress?
+    let result: SourceCleanupResult?
+    let error: String?
 }
 
 struct SearchIndex: Codable {
@@ -418,6 +445,8 @@ struct SocialVideoStreamEvent: Codable {
     let message: String?
     let result: SocialVideoResult?
     let error: String?
+    let encodedSeconds: Double?
+    let durationSeconds: Double?
 }
 
 struct CountResult: Codable {
